@@ -494,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn single_long_line_does_not_reserve_offsets_for_phantom_lines() {
+    fn single_long_line_cursor_advances_once_and_roundtrips() {
         let content = "x".repeat(1024 * 1024);
         let mut src = Src::new(&content);
         assert_eq!(src.peek(), Some(content.as_str()));

@@ -10,7 +10,6 @@ import { versionLineageRoute } from "../src/ui/versionLineage.ts";
 import { buildScopeTransition } from "../src/ui/versionTransition.ts";
 import { searchVersions } from "../src/ui/versionWindow.ts";
 import type { Cst, MicaNode } from "../src/wasm/bridge.ts";
-import init, { content_signature, has_content } from "../src/wasm/pkg/mica_core.js";
 
 const MIB = 1024 * 1024;
 const TIME_BUDGET_MS = {
@@ -26,19 +25,41 @@ const HEAP_BUDGET_BYTES = 192 * MIB;
 const ARRAY_BUFFER_BUDGET_BYTES = 64 * MIB;
 const RANGE_BUDGET_BYTES = 16 * MIB;
 
-// Use a fresh instance before other calls expand its linear memory. The input
-// crosses WASM, but empty tabs and blank lines need neither an owned tree nor
-// one saved offset per line just to decide whether a version is due.
-const wasm = await init({
-	module_or_path: await readFile(new URL("../src/wasm/pkg/mica_core_bg.wasm", import.meta.url)),
-});
-assert.ok(typeof wasm === "object" && wasm !== null && "memory" in wasm && wasm.memory instanceof WebAssembly.Memory);
+const wasmBytes = await readFile(new URL("../src/wasm/pkg/mica_core_bg.wasm", import.meta.url));
+
+async function checkHistoryProbe(
+	label: string,
+	source: string,
+	containsContent: boolean,
+	budget: number,
+): Promise<void> {
+	// wasm-bindgen caches one instance per module. Give each probe fresh linear
+	// memory so a prior high-water mark cannot hide allocations in this shape.
+	const url = new URL("../src/wasm/pkg/mica_core.js", import.meta.url);
+	url.searchParams.set("history-probe", label);
+	const core = (await import(url.href)) as typeof import("../src/wasm/pkg/mica_core.js");
+	const wasm = await core.default({ module_or_path: wasmBytes });
+	assert.ok(
+		typeof wasm === "object" && wasm !== null && "memory" in wasm && wasm.memory instanceof WebAssembly.Memory,
+	);
+	const initialBytes = wasm.memory.buffer.byteLength;
+	assert.equal(core.has_content(source), containsContent);
+	assert.equal(core.content_signature(source) !== core.content_signature(""), containsContent);
+	const growth = wasm.memory.buffer.byteLength - initialBytes;
+	assert.ok(
+		growth <= budget,
+		`${label} grew WASM memory by ${growth} bytes for ${source.length} bytes (limit ${budget})`,
+	);
+}
+
+// Many short lines must not need an owned tree or one offset per line.
 const emptyTabs = "tab: Empty\n".repeat(8192) + "\n".repeat(131072);
-const initialBytes = wasm.memory.buffer.byteLength;
-assert.equal(has_content(emptyTabs), false);
-assert.equal(content_signature(emptyTabs), content_signature(""));
-const growth = wasm.memory.buffer.byteLength - initialBytes;
-assert.ok(growth <= MIB, `empty history probes grew WASM memory by ${growth} bytes for ${emptyTabs.length} bytes`);
+await checkHistoryProbe("empty history", emptyTabs, false, MIB);
+
+// One long line needs the input copy across the JS/WASM boundary, but neither
+// a second copy of the leaf nor an offset table sized by its byte length.
+const singleLine = "x".repeat(4 * MIB);
+await checkHistoryProbe("single long history line", singleLine, true, singleLine.length + MIB / 4);
 
 interface Measurement<T> {
 	value: T;
