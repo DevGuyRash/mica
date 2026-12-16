@@ -62,7 +62,7 @@ function rebuildStyleObserver(): void {
 	});
 }
 
-function observeWidth(target: Element, subscriber: WidthSubscriber): () => void {
+export function observeWidth(target: Element, subscriber: WidthSubscriber): () => void {
 	let subscribers = widthSubscribers.get(target);
 	if (!subscribers) {
 		subscribers = new Set();

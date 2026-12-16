@@ -59,6 +59,7 @@ import {
 } from "./dockScope";
 import { buildDockRuntimeSource, sourceWithDraft } from "./dockScopeRuntime";
 import { DockScopePicker } from "./dockScopePicker";
+import { mountTabNavigation, revealTabButton } from "./tabNavigation";
 
 /** The hooks a rendered block uses to mutate itself (Live Preview only). */
 export interface EditHooks {
@@ -2701,6 +2702,9 @@ function renderLogicalSection(node: Container, el: HTMLElement, ctx: RenderCtx, 
 	region.addClass("mica-logical-section");
 }
 
+// A group can appear simultaneously in the note, a split and its history inspector.
+let tabGroupSerial = 0;
+
 function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: number[]): void {
 	const wrap = el.createDiv({ cls: "mica-tabs" });
 	markInspectable(wrap, ctx, `tabs:${path.join(".")}`);
@@ -2725,7 +2729,10 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		return;
 	}
 	const navOuter = wrap.createDiv({ cls: "mica-tab-nav-outer" });
-	const nav = navOuter.createDiv({ cls: "mica-tab-nav", attr: { role: "tablist" } });
+	// A native nav is a valid tablist and owns scrolling even in Reading themes
+	// that force overflow: visible on every Markdown div.
+	const nav = navOuter.createEl("nav", { cls: "mica-tab-nav", attr: { role: "tablist", "aria-label": "Tabs" } });
+	const groupId = "mica-tabs-" + ++tabGroupSerial;
 	nav.setAttribute("data-mica-container", "tab");
 	nav.setAttribute("data-path", path.join("."));
 	nav.setAttribute("data-len", String(node.children.length));
@@ -2748,16 +2755,23 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 
 	const btns: HTMLButtonElement[] = [];
 	const panelEls: HTMLElement[] = [];
+	const labels: string[] = [];
+	const setSelected = (k: number, selected: boolean): void => {
+		btns[k].toggleClass("is-active", selected);
+		btns[k].setAttribute("aria-selected", String(selected));
+		btns[k].tabIndex = selected ? 0 : -1;
+		panelEls[k].toggleClass("is-active", selected);
+	};
 	const activate = (k: number, focus = false): void => {
-		btns.forEach((b, m) => {
-			b.toggleClass("is-active", m === k);
-			b.setAttribute("aria-selected", String(m === k));
-			b.tabIndex = m === k ? 0 : -1;
-		});
-		panelEls.forEach((p, m) => p.toggleClass("is-active", m === k));
+		if (active !== k) {
+			setSelected(active, false);
+			setSelected(k, true);
+		}
+		active = k;
 		ctx.ui?.active.set(pk, k);
 		if (!ctx.buildingCombineIndex) ctx.rebuildCombineIndex?.();
-		if (focus) btns[k]?.focus();
+		if (focus) btns[k]?.focus({ preventScroll: true });
+		revealTabButton(nav, btns[k]);
 	};
 
 	tabs.forEach((x, k) => {
@@ -2768,9 +2782,16 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		markInspectable(chip, ctx, `tab:${[...path, x.idx].join(".")}`);
 		chip.addClass("mica-chip-copyable");
 		chip.setAttribute("data-mica-idx", String(x.idx));
+		const id = groupId + "-" + k;
 		const btn = chip.createEl("button", {
-			cls: "mica-tab-btn",
-			attr: { type: "button", role: "tab", "data-mica-tab": [...path, x.idx].join(",") },
+			cls: "clickable-icon mica-tab-btn",
+			attr: {
+				type: "button",
+				role: "tab",
+				id,
+				"aria-controls": id + "-panel",
+				"data-mica-tab": [...path, x.idx].join(","),
+			},
 		});
 		if (icon)
 			setMicaIcon(
@@ -2778,7 +2799,9 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				icon,
 				ctx.chip?.plugin.settings.enabledIconPacks ?? [],
 			);
-		btn.createSpan({ text: display || `Tab ${k + 1}` });
+		const title = display || `Tab ${k + 1}`;
+		labels.push(title);
+		btn.createSpan({ cls: "mica-tab-title", text: title, attr: { dir: "auto" } });
 		btn.addEventListener("click", () => activate(k));
 		const tabCopy: CopyControl = {
 			kind: "tab",
@@ -2841,7 +2864,10 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				ctx.editable?.apply({ op: "moveNode", from: [...path, x.idx], toParent: path, toIndex: target });
 			});
 		}
-		const panel = panels.createDiv({ cls: "mica-tab-panel", attr: { role: "tabpanel" } });
+		const panel = panels.createDiv({
+			cls: "mica-tab-panel",
+			attr: { role: "tabpanel", id: id + "-panel", "aria-labelledby": id },
+		});
 		// The chip already numbers this tab; the panel only takes the outline.
 		markInspectable(panel, ctx, `tab:${[...path, x.idx].join(".")}`, false);
 		const body = panel.createDiv({ cls: "mica-tab-body" });
@@ -2851,6 +2877,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		renderNodes(tab.children, body, ctx, [...path, x.idx], { insert: true });
 		btns.push(btn);
 		panelEls.push(panel);
+		setSelected(k, k === active);
 	});
 
 	if (ctx.editable) {
@@ -2859,22 +2886,14 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		);
 	}
 	const sticky = navOuter.createDiv({ cls: "mica-tab-nav-sticky" });
-	// All-tabs menu (find a tab when the strip overflows).
-	if (tabs.length > 5) {
-		iconButton(sticky, "mica-head-btn", "chevron-down", "All tabs…").addEventListener("click", (e) => {
-			const menu = ownMenu(ctx, new Menu());
-			tabs.forEach((x, k) => {
-				const [display] = splitTitleAttrs((x.c as Container).title);
-				menu.addItem((i) =>
-					i.setTitle(display || `Tab ${k + 1}`).onClick(() => {
-						activate(k, true);
-						btns[k]?.scrollIntoView({ inline: "nearest", block: "nearest" });
-					}),
-				);
-			});
-			menu.showAtMouseEvent(e);
-		});
-	}
+	mountTabNavigation(ctx.app, ctx.component, {
+		nav,
+		sticky,
+		labels,
+		active: () => active,
+		buttons: btns,
+		choose: (index) => activate(index, true),
+	});
 	const groupCopy: CopyControl = {
 		kind: "tabs",
 		label: "Copy tab group contents",
@@ -2922,8 +2941,8 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	nav.addEventListener("keydown", (ev: KeyboardEvent) => {
 		if (ev.target instanceof HTMLInputElement && ev.target.classList.contains("mica-rename")) return;
 		if (ev.altKey) return; // Alt+arrows = reorder (handled on the chip)
-		const current = btns.findIndex((b) => b.tabIndex === 0);
-		if (current < 0 || !btns.length) return;
+		const current = active;
+		if (!btns.length) return;
 		const last = btns.length - 1;
 		const next =
 			ev.key === "ArrowRight"
@@ -2937,6 +2956,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 							: -1;
 		if (next < 0) return;
 		ev.preventDefault();
+		ev.stopPropagation();
 		activate(next, true);
 	});
 
