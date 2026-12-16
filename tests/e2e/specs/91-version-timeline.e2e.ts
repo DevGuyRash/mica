@@ -1,6 +1,6 @@
 import { browser, expect } from "@wdio/globals";
 import { Key } from "webdriverio";
-import { clickLatestMenuItem, seedAndOpenNote } from "../helpers";
+import { clickLatestMenuItem, closeMicaVersionHistory, seedAndOpenNote } from "../helpers";
 
 /** Scope every chip query to its own block. Each test seeds a fresh note, and
  * background leaves stay mounted, so an unscoped `.mica-lp .mica-chip` can match
@@ -219,13 +219,7 @@ describe("version timeline", function () {
 	});
 
 	afterEach(async function () {
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8000,
-			timeoutMsg: "version history did not close",
-		});
+		await closeMicaVersionHistory({ allowAbsent: true });
 	});
 
 	it("shows every checkpoint newest-first with selection available and no mode to enter", async function () {
@@ -292,13 +286,7 @@ describe("version timeline", function () {
 			if (!(file instanceof obsidian.TFile)) throw new Error(`not a file: ${path}`);
 			await app.vault.modify(file, (await app.vault.read(file)).replace("fifth", "unsaved edit"));
 		}, note);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8000,
-			timeoutMsg: "version history did not close before reopening",
-		});
+		await closeMicaVersionHistory();
 		await openHistory(id);
 		const view = await waitForTimeline(
 			(current) => current.working.present,
@@ -472,13 +460,7 @@ describe("version timeline", function () {
 				id,
 			)) as string,
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8000,
-			timeoutMsg: "version history did not close before reopening",
-		});
+		await closeMicaVersionHistory();
 		await openHistory(id);
 		const view = await waitForTimeline(
 			(current) => current.rows.length === 5,
