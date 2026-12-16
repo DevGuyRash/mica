@@ -11,7 +11,19 @@ function deck(id: string, count: number): string {
 		const name = labels[k] ?? (k === 8 || k === count - 1 ? "Lighting" : "Challenge " + (k + 1));
 		return "tab: " + name + "\nPanel " + (k + 1) + " content";
 	});
-	return ["Introduction.", "", "```mica id=" + id, tabs.join("\n\n"), "```", "", "End."].join("\n");
+	return [
+		"---",
+		`mica-id: "${crypto.randomUUID()}"`,
+		"---",
+		"",
+		"Introduction.",
+		"",
+		"```mica id=" + id,
+		tabs.join("\n\n"),
+		"```",
+		"",
+		"End.",
+	].join("\n");
 }
 
 async function mount(path: string, mode: NoteViewMode, count: number, width: number): Promise<void> {
@@ -35,6 +47,7 @@ async function mount(path: string, mode: NoteViewMode, count: number, width: num
 						.forEach((prior) => delete prior.dataset.fixture);
 					block.dataset.fixture = "tab-navigation";
 					block.style.width = w + "px";
+					block.style.maxWidth = "100%";
 					return true;
 				},
 				path,
@@ -56,8 +69,10 @@ async function geometry() {
 		const r = trigger?.getBoundingClientRect();
 		const bounds = strip.getBoundingClientRect();
 		const active = selected.getBoundingClientRect();
+		const label = selected.querySelector<HTMLElement>(".mica-tab-title")!;
 		return {
 			overflow: strip.scrollWidth > strip.clientWidth,
+			readable: label.clientWidth >= Math.min(label.scrollWidth, 70),
 			number: trigger?.textContent,
 			hit: !!r && trigger?.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)),
 			visible: active.left >= bounds.left - 1 && active.right <= bounds.right + 1,
@@ -161,6 +176,135 @@ describe("Mica tab navigation", function () {
 		}
 	});
 
+	it("keeps one active panel when switching to a side index or narrowing the pane", async function () {
+		const file = "TabIndex.md";
+		const source = deck("nav-index", 14);
+		await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
+		const reopen = await browser.executeObsidian(({ app }) => {
+			const left = app.workspace.leftSplit;
+			if (left.collapsed || innerWidth < 800) return false;
+			left.collapse();
+			return true;
+		});
+		try {
+			await mount(file, "live", 14, 750);
+			const toggle = root + ' [data-mica-action="tab-index"]';
+			const nav = root + ' [role="tablist"]';
+			if (await browser.executeObsidian(() => innerWidth < 800)) {
+				expect(await $(toggle).isDisplayed()).toBe(false);
+				expect((await geometry()).hit).toBe(true);
+				return;
+			}
+			await $(toggle).waitForDisplayed({ timeout: 2400 });
+			await $(toggle).click();
+			await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
+			const fronts = () =>
+				browser.executeObsidian((_, selector) => {
+					const group = document.querySelector<HTMLElement>(selector)!;
+					const column = group.querySelector<HTMLElement>('[role="tablist"]')!;
+					const active = group.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')!;
+					const panel = group.querySelector<HTMLElement>(".mica-tab-panel.is-active")!;
+					const box = column.getBoundingClientRect(),
+						item = active.getBoundingClientRect();
+					return {
+						beside: box.right <= panel.getBoundingClientRect().left + 1,
+						visible: item.top >= box.top - 1 && item.bottom <= box.bottom + 1,
+						count: group.querySelectorAll('[role="tablist"]').length,
+						axis: column.dataset.axis,
+					};
+				}, root);
+			expect(await fronts()).toEqual({ beside: true, visible: true, count: 1, axis: "y" });
+			await $(nav + ' [aria-selected="true"]').click();
+			await browser.executeObsidian(
+				(_, selector) =>
+					document.querySelector<HTMLButtonElement>(selector + ' [aria-selected="true"]')!.focus(),
+				nav,
+			);
+			await browser.keys("End");
+			expect((await geometry()).panel).toContain("Panel 14 content");
+			expect((await fronts()).visible).toBe(true);
+			await browser.keys("ArrowUp");
+			expect((await geometry()).panel).toContain("Panel 13 content");
+			await mount(file, "live", 14, 330);
+			await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "horizontal");
+			expect((await geometry()).visible).toBe(true);
+			expect((await geometry()).panel).toContain("Panel 13 content");
+			await mount(file, "live", 14, 750);
+			await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
+			expect((await fronts()).visible).toBe(true);
+			await $(toggle).click();
+			expect(await $(nav).getAttribute("aria-orientation")).toBe("horizontal");
+			expect(
+				await browser.executeObsidian(({ app, obsidian }) =>
+					app.workspace.getActiveViewOfType(obsidian.MarkdownView)?.getViewData(),
+				),
+			).toBe(source);
+		} finally {
+			if (reopen) await browser.executeObsidian(({ app }) => app.workspace.leftSplit.expand());
+		}
+	});
+
+	it("reorders tabs along the visible axis and commits their associated panels", async function () {
+		const file = "Reorder deck.md";
+		const source = deck("nav-reorder", 5);
+		await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
+		const reopen = await browser.executeObsidian(({ app }) => {
+			const left = app.workspace.leftSplit;
+			if (left.collapsed || innerWidth < 800) return false;
+			left.collapse();
+			return true;
+		});
+		try {
+			await mount(file, "live", 5, 750);
+			const nav = root + ' [role="tablist"]';
+			const toggle = root + ' [data-mica-action="tab-index"]';
+			const showSide = await browser.executeObsidian(() => innerWidth >= 800);
+			if (showSide) {
+				await $(toggle).waitForDisplayed();
+				await $(toggle).click();
+				await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
+			}
+			const points = await browser.executeObsidian(
+				(_, q, vertical) => {
+					const [first, second] = Array.from(
+						document.querySelectorAll<HTMLElement>(q + " .mica-tab-chip"),
+						(chip) => chip.getBoundingClientRect(),
+					);
+					const start = { x: Math.round(first.left + 8), y: Math.round(first.top + first.height / 2) };
+					const end = vertical
+						? { x: Math.round(second.left + second.width / 2), y: Math.round(second.bottom + 1) }
+						: { x: Math.round(second.right + 1), y: start.y };
+					return { start, end };
+				},
+				nav,
+				showSide,
+			);
+			await browser
+				.action("pointer")
+				.move(points.start)
+				.down()
+				.move({ ...points.end, duration: 300 })
+				.up()
+				.perform();
+			const panelOrder = async () =>
+				browser.executeObsidian(async ({ app, obsidian }) => {
+					const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView)!;
+					if (!view.file) return false;
+					const disk = await app.vault.read(view.file);
+					const editor = view.getViewData();
+					return (
+						editor === disk &&
+						/tab: Asset families\s+Panel 2 content\s+tab: Overview\s+Panel 1 content/.test(editor)
+					);
+				});
+			await browser.waitUntil(panelOrder, {
+				timeout: 8500,
+				timeoutMsg: "The visual reorder did not commit intact tab content to both editor and disk",
+			});
+		} finally {
+			if (reopen) await browser.executeObsidian(({ app }) => app.workspace.leftSplit.expand());
+		}
+	});
 	it("scrolls only the overflowing strip until its end, then lets the note scroll", async function () {
 		const file = "TabWheel.md";
 		const source = deck("nav-wheel", 14) + "\n\n" + "A paragraph after the deck.\n\n".repeat(70);
@@ -202,7 +346,11 @@ describe("Mica tab navigation", function () {
 	it("keeps the jump control reachable with only five long labels in a narrow pane", async function () {
 		const file = "TabNarrow.md";
 		await seedAndOpenNote(file, deck("nav-narrow", 5), { mode: "live", overwriteExisting: true });
-		await mount(file, "live", 5, 350);
+		await mount(file, "live", 5, 211);
+		await browser.waitUntil(async () => (await geometry()).readable, {
+			timeout: 2400,
+			timeoutMsg: "The group tools consumed the selected label",
+		});
 		const narrow = await geometry();
 		expect(narrow.overflow).toBe(true);
 		expect(narrow.hit).toBe(true);

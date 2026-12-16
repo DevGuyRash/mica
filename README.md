@@ -88,6 +88,12 @@ Everything is ordinary Markdown, and Mica sizes fences for you — you never cou
 - **Live Preview** — rendered and editable: the full direct-manipulation experience. A pencil glyph in the block header tells you it's editable (a book means read-only).
 - **Source mode** — plain Markdown, byte-exact round-trips, nothing hidden.
 
+### Finding a tab
+
+Click **All tabs** (the count and chevron in narrow panes) to search a group by title or jump directly to a position such as `#14`. The numbers distinguish duplicate titles. Use Up/Down and Enter to choose, or Escape to return without switching. Scrolling over a long strip pans across labels without activating them. At either end, the note scrolls normally.
+
+With five or more tabs in a wide pane, **Side index** puts the same tabs in a numbered list beside the page. Use Up/Down there instead of Left/Right; Home and End move to the first and last tabs in either layout. Narrowing the pane returns to a row without losing the active tab. This is a view choice, independent of color and not written to the note.
+
 ### The block header and action menus
 
 Hover a block (or pin it via settings) for its header: the current **name** and one **⋮ menu** containing collapse, whole-block source editing, appearance, copy, navigator, version history, and save-version actions. An unnamed block displays its note title without writing a `name=` attribute; additional unnamed blocks display ` · 2`, ` · 3`, and so on. Those suffixes are presentation only—stable ids remain authoritative. Sections, tabs, tab groups, grids, cells, nested callouts/code, and folded rows follow the same rule: the drag grip stays direct where useful and secondary actions live in one consistent menu. Menus default to click; optional delayed hover is disabled automatically on touch/coarse pointers, while click, Enter, Space, context menus, and folded-row activation remain available. The **Section actions** settings composer can hide copy, editing, conversion, combine, fold, or delete commands from semantic sections without changing editor, block, tab, grid, or cell controls; drag always remains available.
@@ -204,10 +210,10 @@ await window.mica.versionsDiff("My Note.md", base, other, "word");
 
 ## Settings
 
-Grouped by intent — **Storage**, **Versioning**, **Comparing**, **Appearance**, **Copying**, **Editors**, **Migration**:
+Settings are grouped by task. For editor tools, long-block controls and section actions, select items in the available and active lists, then use the buttons to add, remove or reorder them. Double-clicking moves an item between lists.
 
 - **Storage** — choose a visible folder inside the vault with **Apply after restart**. The active store stays in place until startup can safely move it; the portable `mica.json` keeps the plugin and CLI on the same history.
-- **Appearance** — a **theme gallery** (Match Obsidian, Slate, Ocean, Forest, Sunset, Grape, Rose, Carbon, Cyber, Solar) with live previews; accent override; density; corner radius; tab style (connected / underline / pill); **block header** visibility (hover / always / never); animations; version chip; tab spacing; editor sizing. Any single block can override accent/density/tab style/radius from its ⋮ menu.
+- **Appearance** — **Match Obsidian** follows the host by default. **Graphite** pairs cool neutrals with violet, and **Paper** pairs warm neutrals with teal. Both adapt to light and dark mode without changing the vault theme. Preview these or Slate, Ocean, Forest, Sunset, Grape, Rose, Carbon, Cyber and Solar. Other controls include an accent override; density; corner radius; tab style (connected / underline / pill); **block header** visibility (hover / always / never); animations; version chip; tab spacing; editor sizing. Any single block can override accent/density/tab style/radius from its ⋮ menu.
 - **Copying** — independently retain `tab:` / `:::` layout syntax, wrap copies in an outer Mica block, add aligned line numbers, and number authored content or complete output. Generated outer fences are sized around nested code blocks and never duplicate a block id.
 - **Editors** — global live line numbers, whitespace visualization, marker-preserving Markdown styling, autosize/max height, save/click-away behavior, and a configurable formatting ribbon. Custom buttons validate their name/template/icon, avoid id collisions, update already-open toolbars, and can target Markdown, code, or both. Entity actions promote only while they fit; tabs stay compact with hover/focus dots plus right-click, and the hover dots can be disabled without removing keyboard/context-menu access.
 - **Comparing** — choose diff defaults and optionally append exact local timestamps to relative version ages.

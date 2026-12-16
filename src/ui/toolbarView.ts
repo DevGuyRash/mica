@@ -11,6 +11,7 @@ import {
 } from "./toolSpec";
 import { normalizeToolbarLayout, packToolbarEntries, type ToolbarLayoutEntry } from "./toolbarLayout";
 import * as verbs from "./toolbar";
+import { pinPanel } from "./popoverPosition";
 
 /** Common fence languages offered first in the codeblock picker. */
 const COMMON_LANGS = [
@@ -322,7 +323,6 @@ function renderItem(
 			undefined,
 			caret,
 		);
-		positionPopoverUnder(bar, group);
 	};
 	caret.addEventListener("click", openVariants);
 	group.addEventListener("pointerenter", () => {
@@ -355,25 +355,25 @@ function openPopover(
 	// BODY-level and fixed: no ancestor overflow (narrow cells, the quick
 	// bar's shrink container) can clip the panel.
 	closeActivePopover?.();
-	const panel = document.body.createDiv({ cls: "mica-popover mica-tb-popover" });
+	const doc = bar.ownerDocument;
+	const panel = doc.body.createDiv({ cls: "mica-popover mica-tb-popover" });
 	activePopoverBar = bar;
 	opener?.setAttribute("aria-haspopup", "dialog");
 	opener?.setAttribute("aria-expanded", "true");
-	const r = bar.getBoundingClientRect();
-	panel.setCssStyles({ position: "fixed" });
-	panel.style.left = `${Math.min(Math.max(8, r.left), window.innerWidth - 356)}px`;
-	panel.style.top = `${Math.min(r.bottom + 4, window.innerHeight - 120)}px`;
-	panel.style.maxHeight = `${Math.max(120, window.innerHeight - r.bottom - 20)}px`;
-	panel.setCssStyles({ overflowY: "auto" });
+	panel.setAttribute("role", "dialog");
+	panel.setAttribute("aria-label", opener?.getAttribute("aria-label") ?? "Toolbar options");
+	// build can close synchronously, before the panel is positioned.
+	let unpin: (() => void) | undefined = undefined;
 	let closed = false;
 	let restoreFocus = false;
 	const close = (): void => {
 		if (closed) return;
 		closed = true;
+		unpin?.();
 		onClose?.();
 		panel.remove();
-		document.removeEventListener("pointerdown", onOutside, true);
-		document.removeEventListener("keydown", onEsc, true);
+		doc.removeEventListener("pointerdown", onOutside, true);
+		doc.removeEventListener("keydown", onEsc, true);
 		if (closeActivePopover === close) closeActivePopover = null;
 		if (activePopoverBar === bar) activePopoverBar = null;
 		opener?.setAttribute("aria-expanded", "false");
@@ -393,17 +393,16 @@ function openPopover(
 			close();
 		}
 	};
-	document.addEventListener("pointerdown", onOutside, true);
-	document.addEventListener("keydown", onEsc, true);
+	doc.addEventListener("pointerdown", onOutside, true);
+	doc.addEventListener("keydown", onEsc, true);
+	const fromKeyboard = opener?.matches(":focus-visible");
 	build(panel, close);
-}
-
-/** Nudge the open popover to sit under `anchor` (variant groups). */
-function positionPopoverUnder(_bar: HTMLElement, anchor: HTMLElement): void {
-	const panel = document.body.querySelector<HTMLElement>(".mica-tb-popover");
-	if (!panel) return;
-	const left = anchor.getBoundingClientRect().left;
-	panel.style.left = `${Math.min(Math.max(8, left), window.innerWidth - 356)}px`;
+	if (closed) return;
+	// A tool can move back into a hidden overflow slot as its picker opens.
+	// In that case use the visible strip instead of the detached button.
+	const anchor = opener?.getClientRects().length ? opener : bar;
+	unpin = pinPanel(panel, anchor);
+	if (fromKeyboard) panel.querySelector<HTMLElement>("input, button:not(:disabled)")?.focus();
 }
 
 // ---------------------------------------------------------------------------

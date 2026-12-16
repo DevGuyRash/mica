@@ -102,13 +102,18 @@ class TabPicker extends SuggestModal<Choice> {
 	}
 }
 
-/** Scope incidental scrolling to the horizontal strip: scrollIntoView can also
+/** Scope incidental scrolling to the tab list: scrollIntoView can also
  * jump the note, a surrounding grid, or the history inspector. */
 export function revealTabButton(nav: HTMLElement, button: HTMLButtonElement): void {
 	if (!nav.isConnected || !button.isConnected) return;
 	const bounds = nav.getBoundingClientRect();
 	if (!bounds.width) return;
 	const chip = button.getBoundingClientRect();
+	if (nav.dataset.axis === "y") {
+		const vertical = chip.top < bounds.top ? chip.top - bounds.top : Math.max(0, chip.bottom - bounds.bottom);
+		if (vertical) nav.scrollTop += vertical;
+		return;
+	}
 	const offset = chip.left < bounds.left ? chip.left - bounds.left : Math.max(0, chip.right - bounds.right);
 	if (offset) nav.scrollLeft += offset;
 }
@@ -117,6 +122,7 @@ export function revealTabButton(nav: HTMLElement, button: HTMLButtonElement): vo
  * belongs to the note. Leave horizontal trackpad gestures and shortcuts native. */
 function panTabs(nav: HTMLElement, event: WheelEvent): void {
 	if (
+		nav.dataset.axis === "y" ||
 		!event.cancelable ||
 		event.defaultPrevented ||
 		!event.deltaY ||
@@ -142,6 +148,8 @@ function panTabs(nav: HTMLElement, event: WheelEvent): void {
 }
 
 interface TabNavigation {
+	group: HTMLElement;
+	index?: { enabled: boolean; remember: (enabled: boolean) => void };
 	nav: HTMLElement;
 	sticky: HTMLElement;
 	labels: readonly string[];
@@ -153,7 +161,7 @@ interface TabNavigation {
 export function mountTabNavigation(
 	app: App,
 	owner: Component,
-	{ nav, sticky, labels, active, buttons, choose }: TabNavigation,
+	{ group, index, nav, sticky, labels, active, buttons, choose }: TabNavigation,
 ): void {
 	if (buttons.length < 2) return;
 	nav.addEventListener("wheel", (event) => panTabs(nav, event), { passive: false });
@@ -170,6 +178,40 @@ export function mountTabNavigation(
 	trigger.createSpan({ cls: "mica-tab-caption", text: "All tabs" });
 	trigger.createSpan({ cls: "mica-tab-count", text: String(labels.length) });
 	setIcon(trigger.createSpan({ cls: "mica-tab-chevron" }), "chevron-down");
+	if (index && buttons.length >= 5) {
+		const toggle = sticky.createEl("button", {
+			cls: "clickable-icon mica-tab-index",
+			attr: {
+				type: "button",
+				"aria-label": "Side index",
+				"aria-pressed": "false",
+				"data-mica-action": "tab-index",
+			},
+		});
+		toggle.hidden = true;
+		setIcon(toggle, "panel-left");
+		// One list, one active item. Rotate navigation, scrolling and drag axes
+		// together, and keep the reader's choice when a narrow pane falls back.
+		const layout = (): void => {
+			const fits = group.clientWidth >= 38 * (parseFloat(group.win.getComputedStyle(group).fontSize) || 16);
+			const side = fits && index.enabled;
+			if (!fits && toggle === group.ownerDocument.activeElement) trigger.focus({ preventScroll: true });
+			toggle.hidden = !fits;
+			toggle.setAttribute("aria-pressed", String(side));
+			group.toggleClass("mica-side-index", side);
+			nav.dataset.axis = side ? "y" : "x";
+			nav.setAttribute("aria-orientation", side ? "vertical" : "horizontal");
+		};
+		toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+		toggle.addEventListener("click", (event) => {
+			event.stopPropagation();
+			index.enabled = !index.enabled;
+			index.remember(index.enabled);
+			layout();
+			revealTabButton(nav, buttons[active()]);
+		});
+		owner.register(observeWidth(group, layout));
+	}
 	let picker: TabPicker | null = null;
 	let disposed = false;
 	const stop = observeWidth(nav, () => revealTabButton(nav, buttons[active()]));

@@ -5,6 +5,7 @@ import {
 	PluginSettingTab,
 	Setting,
 	setIcon,
+	type ColorComponent,
 	type SettingDefinitionItem,
 	type SliderComponent,
 	type TextComponent,
@@ -12,6 +13,7 @@ import {
 import { ICON_PACKS, requiredAttribution } from "./icons/iconPacks";
 import { forgetIconPack } from "./icons/iconPackRuntime";
 import { builtinTools, DEFAULT_TOOLBAR_LAYOUT, type CustomTool } from "./ui/toolSpec";
+import { actionComposer } from "./ui/actionComposer";
 import type MicaPlugin from "./main";
 import { OBSIDIAN_CALLOUT_TYPES } from "./wasm/bridge";
 import { SECTION_ACTION_OPTIONS, type SectionActionPreferenceId } from "./ui/sectionActionPrefs";
@@ -26,10 +28,11 @@ import {
 export type MicaTabStyle = "underline" | "connected" | "pill";
 export type MicaDensity = "comfortable" | "compact";
 
-/** Selectable themes. `default` inherits Obsidian's accent; the rest set a
- * distinctive accent that retints Mica's chrome + borders cohesively. */
+/** Match the host by default. Palette previews and the live block share CSS tokens. */
 export const MICA_THEMES: { id: string; name: string }[] = [
 	{ id: "default", name: "Match Obsidian" },
+	{ id: "graphite", name: "Graphite" },
+	{ id: "paper", name: "Paper" },
 	{ id: "slate", name: "Slate" },
 	{ id: "ocean", name: "Ocean" },
 	{ id: "forest", name: "Forest" },
@@ -572,54 +575,71 @@ export class MicaSettingTab extends PluginSettingTab {
 
 		group("Appearance");
 
+		let accentPicker: ColorComponent | undefined;
+		let showingPreset = false;
 		add(
 			"Theme",
-			"A named look. Each sets an accent that retints the whole block; “Match Obsidian” follows your theme's accent.",
+			"Match Obsidian follows your current theme. Graphite and Paper also adapt to light and dark mode. This only styles Mica.",
 			(setting) => {
-				setting.setClass("mica-setting-stack").then((setting) => {
-					const gallery = setting.settingEl.createDiv({ cls: "mica-theme-gallery" });
-					const paintGallery = (): void => {
-						gallery.empty();
-						for (const t of MICA_THEMES) {
-							const card = gallery.createEl("button", {
-								cls: `mica-theme-card mica-theme-${t.id} ${s.theme === t.id ? "is-on" : ""}`,
-								attr: { type: "button", "aria-label": `Use the ${t.name} theme` },
-							});
-							const mini = card.createDiv({ cls: "mica-theme-mini" });
-							const tabs = mini.createDiv({ cls: "mica-theme-mini-tabs" });
-							tabs.createSpan({ cls: "is-active" });
-							tabs.createSpan();
-							tabs.createSpan();
-							mini.createDiv({ cls: "mica-theme-mini-body" });
-							card.createDiv({ cls: "mica-theme-card-name", text: t.name });
-							card.addEventListener("click", () => {
-								s.theme = t.id;
-								void commit("theme")
-									.then(paintGallery)
-									.catch((error: unknown) => {
-										const detail = error instanceof Error ? error.message : String(error);
-										console.error("Mica: could not update theme", error);
-										new Notice(`Mica: could not update theme — ${detail}`);
-									});
-							});
-						}
-					};
-					paintGallery();
+				setting.setClass("mica-setting-stack");
+				const gallery = setting.settingEl.createDiv({
+					cls: "mica-theme-gallery",
+					attr: { role: "group", "aria-label": "Mica themes" },
 				});
+				for (const { id, name } of MICA_THEMES) {
+					const card = gallery.createEl("button", {
+						cls: "clickable-icon mica-theme-card mica-theme-" + id,
+						attr: { type: "button", "aria-label": name, "aria-pressed": String(s.theme === id) },
+					});
+					const mini = card.createSpan({ cls: "mica-theme-mini", attr: { "aria-hidden": "true" } });
+					const tabs = mini.createSpan({ cls: "mica-theme-mini-tabs" });
+					tabs.createSpan({ cls: "is-active" });
+					tabs.createSpan();
+					tabs.createSpan();
+					const body = mini.createSpan({ cls: "mica-theme-mini-body" });
+					body.createSpan();
+					body.createSpan();
+					const caption = card.createSpan({ cls: "mica-theme-card-name", text: name });
+					setIcon(caption.createSpan({ cls: "mica-theme-check", attr: { "aria-hidden": "true" } }), "check");
+					card.addEventListener("click", () => {
+						if (s.theme === id) return;
+						s.theme = id;
+						// Keep the focused card in the DOM while the preference is saved.
+						gallery.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+						card.setAttribute("aria-pressed", "true");
+						void commit("theme").catch((error: unknown) => {
+							const detail = error instanceof Error ? error.message : String(error);
+							console.error("Mica: could not update theme", error);
+							new Notice(`Mica: could not save the theme — ${detail}`);
+						});
+						if (!s.accentColor && accentPicker) {
+							// ColorComponent.setValue also calls onChange in some host versions.
+							// Showing a preset must not silently create a custom accent.
+							showingPreset = true;
+							try {
+								accentPicker.setValue(this.resolvedAccent());
+							} finally {
+								showingPreset = false;
+							}
+						}
+					});
+				}
 			},
 		);
 
 		add(
 			"Accent color",
-			"Override the theme's accent — it drives tabs, borders, and state. Reset to follow the theme.",
+			"Overrides the selected palette until you reset it. Individual blocks can also have their own accent.",
 			(setting) => {
 				setting
-					.addColorPicker((c) =>
+					.addColorPicker((c) => {
+						accentPicker = c;
 						c.setValue(this.resolvedAccent()).onChange(async (v) => {
+							if (showingPreset) return;
 							s.accentColor = v;
 							await commit("accentColor");
-						}),
-					)
+						});
+					})
 					.addExtraButton((b) =>
 						b
 							.setIcon("rotate-ccw")
@@ -1171,213 +1191,46 @@ export class MicaSettingTab extends PluginSettingTab {
 	 * storing a whitelist, so future actions remain discoverable by default. */
 	private renderSectionActionEditor(containerEl: HTMLElement): void {
 		const s = this.micaPlugin.settings;
-		const hidden = new Set<SectionActionPreferenceId>(s.hiddenSectionActions);
-		const root = containerEl.createDiv({ cls: "mica-ribbon-editor mica-section-action-editor" });
-		let selectedHidden: SectionActionPreferenceId | null = null;
-		let selectedShown: SectionActionPreferenceId | null = null;
-
-		const save = async (): Promise<void> => {
-			s.hiddenSectionActions = SECTION_ACTION_OPTIONS.map((option) => option.id).filter((id) => hidden.has(id));
-			await commitSetting(this.micaPlugin, "hiddenSectionActions");
-		};
-
-		const paint = (): void => {
-			root.empty();
-			const makePane = (
-				title: string,
-				options: readonly (typeof SECTION_ACTION_OPTIONS)[number][],
-				selected: SectionActionPreferenceId | null,
-				onSelect: (id: SectionActionPreferenceId) => void,
-				onActivate: (id: SectionActionPreferenceId) => void,
-			): void => {
-				const pane = root.createDiv({ cls: "mica-ribbon-pane" });
-				pane.createDiv({ cls: "mica-ribbon-title", text: title });
-				const list = pane.createDiv({ cls: "mica-ribbon-list" });
-				for (const option of options) {
-					const row = list.createEl("button", {
-						cls: `clickable-icon mica-ribbon-item ${selected === option.id ? "is-selected" : ""}`,
-						attr: { type: "button" },
-					});
-					setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), option.icon);
-					row.createSpan({ text: option.label });
-					row.addEventListener("click", () => onSelect(option.id));
-					row.addEventListener("dblclick", () => onActivate(option.id));
-				}
-				if (!options.length)
-					list.createDiv({
-						cls: "mica-section-action-empty",
-						text: title === "Hidden" ? "No actions hidden" : "Only drag and drop remains",
-					});
-			};
-
-			makePane(
-				"Hidden",
-				SECTION_ACTION_OPTIONS.filter((option) => hidden.has(option.id)),
-				selectedHidden,
-				(id) => {
-					selectedHidden = id;
-					selectedShown = null;
-					paint();
-				},
-				(id) => {
-					hidden.delete(id);
-					selectedHidden = null;
-					void save().then(paint);
-				},
-			);
-
-			const mid = root.createDiv({ cls: "mica-ribbon-mid" });
-			const midButton = (icon: string, label: string, run: () => void): void => {
-				const button = mid.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(button, icon);
-				button.addEventListener("click", () => {
-					run();
-					void save().then(paint);
-				});
-			};
-			midButton("chevron-right", "Show selected action", () => {
-				if (selectedHidden) hidden.delete(selectedHidden);
-				selectedHidden = null;
-			});
-			midButton("chevron-left", "Hide selected action", () => {
-				if (selectedShown) hidden.add(selectedShown);
-				selectedShown = null;
-			});
-			midButton("chevrons-right", "Show every section action", () => {
-				hidden.clear();
-				selectedHidden = null;
-			});
-			midButton("chevrons-left", "Hide every optional section action", () => {
-				for (const option of SECTION_ACTION_OPTIONS) hidden.add(option.id);
-				selectedShown = null;
-			});
-			midButton("rotate-ccw", "Reset section actions", () => {
-				hidden.clear();
-				selectedHidden = null;
-				selectedShown = null;
-			});
-
-			makePane(
-				"Shown on sections",
-				SECTION_ACTION_OPTIONS.filter((option) => !hidden.has(option.id)),
-				selectedShown,
-				(id) => {
-					selectedShown = id;
-					selectedHidden = null;
-					paint();
-				},
-				(id) => {
-					hidden.add(id);
-					selectedShown = null;
-					void save().then(paint);
-				},
-			);
-		};
-		paint();
+		const hidden = new Set(s.hiddenSectionActions);
+		const ids = SECTION_ACTION_OPTIONS.map(({ id }) => id);
+		actionComposer(containerEl, {
+			className: "mica-section-action-editor",
+			options: SECTION_ACTION_OPTIONS,
+			current: ids.filter((id) => !hidden.has(id)),
+			defaults: ids,
+			available: "Hidden",
+			chosen: "Shown on sections",
+			empty: ["No actions hidden", "Only drag and drop remains"],
+			add: "Show selected action",
+			remove: "Hide selected action",
+			bulk: ["Show every section action", "Hide every optional section action"],
+			reset: "Reset section actions",
+			save: (shown) => {
+				const active = new Set(shown);
+				s.hiddenSectionActions = ids.filter((id) => !active.has(id));
+				return commitSetting(this.micaPlugin, "hiddenSectionActions");
+			},
+		});
 	}
 
 	private renderDockActionEditor(containerEl: HTMLElement): void {
 		const s = this.micaPlugin.settings;
-		const root = containerEl.createDiv({ cls: "mica-ribbon-editor mica-dock-action-editor" });
-		let selectedAvailable: DockActionId | null = null;
-		let selectedCurrent = -1;
-
-		const save = async (): Promise<void> => {
-			await commitSetting(this.micaPlugin, "dockActionLayout");
-		};
-		const paint = (): void => {
-			root.empty();
-			const available = root.createDiv({ cls: "mica-ribbon-pane" });
-			available.createDiv({ cls: "mica-ribbon-title", text: "Available controls" });
-			const availableList = available.createDiv({ cls: "mica-ribbon-list" });
-			for (const option of DOCK_ACTION_OPTIONS.filter((item) => !s.dockActionLayout.includes(item.id))) {
-				const row = availableList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedAvailable === option.id ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), option.icon);
-				row.createSpan({ text: option.label });
-				row.addEventListener("click", () => {
-					selectedAvailable = option.id;
-					selectedCurrent = -1;
-					paint();
-				});
-				row.addEventListener("dblclick", () => {
-					s.dockActionLayout.push(option.id);
-					selectedAvailable = null;
-					void save().then(paint);
-				});
-			}
-
-			const middle = root.createDiv({ cls: "mica-ribbon-mid" });
-			const middleButton = (icon: string, label: string, run: () => void): void => {
-				const button = middle.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(button, icon);
-				button.addEventListener("click", () => {
-					run();
-					void save().then(paint);
-				});
-			};
-			middleButton("chevron-right", "Add selected control", () => {
-				if (selectedAvailable) s.dockActionLayout.push(selectedAvailable);
-				selectedAvailable = null;
-			});
-			middleButton("chevron-left", "Remove selected control", () => {
-				if (selectedCurrent >= 0) s.dockActionLayout.splice(selectedCurrent, 1);
-				selectedCurrent = -1;
-			});
-			middleButton("rotate-ccw", "Reset dock controls", () => {
-				s.dockActionLayout = [...DEFAULT_DOCK_ACTION_LAYOUT];
-				selectedAvailable = null;
-				selectedCurrent = -1;
-			});
-
-			const current = root.createDiv({ cls: "mica-ribbon-pane" });
-			current.createDiv({ cls: "mica-ribbon-title", text: "Your dock (in order)" });
-			const currentList = current.createDiv({ cls: "mica-ribbon-list" });
-			s.dockActionLayout.forEach((id, index) => {
-				const option = DOCK_ACTION_OPTIONS.find((item) => item.id === id);
-				if (!option) return;
-				const row = currentList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedCurrent === index ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), option.icon);
-				row.createSpan({ text: option.label });
-				row.addEventListener("click", () => {
-					selectedCurrent = index;
-					selectedAvailable = null;
-					paint();
-				});
-			});
-			const order = current.createDiv({ cls: "mica-ribbon-order" });
-			const orderButton = (icon: string, label: string, delta: -1 | 1): void => {
-				const button = order.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(button, icon);
-				button.addEventListener("click", () => {
-					const next = selectedCurrent + delta;
-					if (selectedCurrent < 0 || next < 0 || next >= s.dockActionLayout.length) return;
-					[s.dockActionLayout[selectedCurrent], s.dockActionLayout[next]] = [
-						s.dockActionLayout[next],
-						s.dockActionLayout[selectedCurrent],
-					];
-					selectedCurrent = next;
-					void save().then(paint);
-				});
-			};
-			orderButton("arrow-up", "Move selected control up", -1);
-			orderButton("arrow-down", "Move selected control down", 1);
-		};
-		paint();
+		actionComposer(containerEl, {
+			className: "mica-dock-action-editor",
+			options: DOCK_ACTION_OPTIONS,
+			current: s.dockActionLayout,
+			defaults: DEFAULT_DOCK_ACTION_LAYOUT,
+			available: "Available controls",
+			chosen: "Your dock (in order)",
+			add: "Add selected control",
+			remove: "Remove selected control",
+			reset: "Reset dock controls",
+			move: ["Move selected control up", "Move selected control down"],
+			save: (layout) => {
+				s.dockActionLayout = layout;
+				return commitSetting(this.micaPlugin, "dockActionLayout");
+			},
+		});
 	}
 
 	private paintDockContrast(containerEl: HTMLElement): void {
@@ -1394,142 +1247,30 @@ export class MicaSettingTab extends PluginSettingTab {
 		status.toggleClass("is-warning", ratio !== null && ratio < 4.5);
 	}
 
-	/**
-	 * The ribbon composer: available items on the left, the current toolbar on
-	 * the right, arrows in the middle (add / remove / add-all / remove-all),
-	 * reorder buttons, a separator well, and user-defined template buttons.
-	 */
 	private renderToolbarEditor(containerEl: HTMLElement): void {
 		const s = this.micaPlugin.settings;
-		const save = (): Promise<void> => commitSetting(this.micaPlugin, "toolbarLayout");
-
-		const root = containerEl.createDiv({ cls: "mica-ribbon-editor" });
-		let selectedAvail: string | null = null;
-		let selectedCurrent = -1;
-
-		const catalog = (): { id: string; icon: string; label: string }[] => [
-			...builtinTools().map((t) => ({ id: t.id, icon: t.icon, label: t.label })),
-			...s.customTools.map((c) => ({ id: `custom:${c.id}`, icon: c.icon || "sparkles", label: c.name })),
-		];
-		const labelOf = (id: string): { icon: string; label: string } => {
-			if (id === "|") return { icon: "separator-vertical", label: "Separator" };
-			return catalog().find((t) => t.id === id) ?? { icon: "help-circle", label: id };
-		};
-
-		const paint = (): void => {
-			root.empty();
-			const avail = root.createDiv({ cls: "mica-ribbon-pane" });
-			avail.createDiv({ cls: "mica-ribbon-title", text: "Available" });
-			const availList = avail.createDiv({ cls: "mica-ribbon-list" });
-			const inLayout = new Set(s.toolbarLayout.filter((x) => x !== "|"));
-			const availIds = [
-				"|",
-				...catalog()
-					.map((t) => t.id)
-					.filter((id) => !inLayout.has(id)),
-			];
-			for (const id of availIds) {
-				const { icon, label } = labelOf(id);
-				const row = availList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedAvail === id ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), icon);
-				row.createSpan({ text: id === "|" ? "Separator (repeatable)" : label });
-				row.addEventListener("click", () => {
-					selectedAvail = id;
-					selectedCurrent = -1;
-					paint();
-				});
-				row.addEventListener("dblclick", () => {
-					s.toolbarLayout.push(id);
-					void save().then(paint);
-				});
-			}
-
-			const mid = root.createDiv({ cls: "mica-ribbon-mid" });
-			const midBtn = (icon: string, label: string, fn: () => void): void => {
-				const b = mid.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(b, icon);
-				b.addEventListener("click", () => {
-					fn();
-					void save().then(paint);
-				});
-			};
-			midBtn("chevron-right", "Add selected", () => {
-				if (selectedAvail) s.toolbarLayout.push(selectedAvail);
-			});
-			midBtn("chevron-left", "Remove selected", () => {
-				if (selectedCurrent >= 0) {
-					s.toolbarLayout.splice(selectedCurrent, 1);
-					selectedCurrent = -1;
-				}
-			});
-			midBtn("chevrons-right", "Add everything", () => {
-				for (const t of catalog()) if (!s.toolbarLayout.includes(t.id)) s.toolbarLayout.push(t.id);
-			});
-			midBtn("chevrons-left", "Empty the toolbar", () => {
-				s.toolbarLayout = [];
-				selectedCurrent = -1;
-			});
-			midBtn("rotate-ccw", "Reset to the default layout", () => {
-				s.toolbarLayout = [...DEFAULT_TOOLBAR_LAYOUT];
-				selectedCurrent = -1;
-			});
-
-			const cur = root.createDiv({ cls: "mica-ribbon-pane" });
-			cur.createDiv({ cls: "mica-ribbon-title", text: "Your toolbar (in order)" });
-			const curList = cur.createDiv({ cls: "mica-ribbon-list" });
-			s.toolbarLayout.forEach((id, i) => {
-				const { icon, label } = labelOf(id);
-				const row = curList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedCurrent === i ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), icon);
-				row.createSpan({ text: label });
-				row.addEventListener("click", () => {
-					selectedCurrent = i;
-					selectedAvail = null;
-					paint();
-				});
-				row.addEventListener("dblclick", () => {
-					s.toolbarLayout.splice(i, 1);
-					selectedCurrent = -1;
-					void save().then(paint);
-				});
-			});
-			const curBtns = cur.createDiv({ cls: "mica-ribbon-order" });
-			const orderBtn = (icon: string, label: string, fn: () => void): void => {
-				const b = curBtns.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(b, icon);
-				b.addEventListener("click", () => {
-					fn();
-					void save().then(paint);
-				});
-			};
-			orderBtn("arrow-up", "Move up", () => {
-				const i = selectedCurrent;
-				if (i > 0) {
-					[s.toolbarLayout[i - 1], s.toolbarLayout[i]] = [s.toolbarLayout[i], s.toolbarLayout[i - 1]];
-					selectedCurrent = i - 1;
-				}
-			});
-			orderBtn("arrow-down", "Move down", () => {
-				const i = selectedCurrent;
-				if (i >= 0 && i < s.toolbarLayout.length - 1) {
-					[s.toolbarLayout[i + 1], s.toolbarLayout[i]] = [s.toolbarLayout[i], s.toolbarLayout[i + 1]];
-					selectedCurrent = i + 1;
-				}
-			});
-		};
-		paint();
+		actionComposer(containerEl, {
+			className: "mica-toolbar-action-editor",
+			options: [
+				{ id: "|", icon: "separator-vertical", label: "Separator" },
+				...builtinTools(),
+				...s.customTools.map((c) => ({ id: "custom:" + c.id, icon: c.icon || "sparkles", label: c.name })),
+			],
+			current: s.toolbarLayout,
+			defaults: DEFAULT_TOOLBAR_LAYOUT,
+			available: "Available",
+			chosen: "Your toolbar (in order)",
+			add: "Add selected",
+			remove: "Remove selected",
+			bulk: ["Add everything", "Empty the toolbar"],
+			reset: "Reset to the default layout",
+			move: ["Move up", "Move down"],
+			repeat: "|",
+			save: (layout) => {
+				s.toolbarLayout = layout;
+				return commitSetting(this.micaPlugin, "toolbarLayout");
+			},
+		});
 	}
 
 	private customToolDefinitions(): MicaSettingDefinition[] {
