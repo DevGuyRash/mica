@@ -33,12 +33,22 @@ async function createNote(path: string, content: string): Promise<void> {
 	);
 }
 
-/** Dismiss the active overlay without depending on Obsidian's close-button markup. */
-async function dismissModal(modal: ".mica-lightbox" | ".mica-versions-modal"): Promise<void> {
+/** Escape closes only the top overlay, without depending on Obsidian's close-button markup. */
+async function dismissModal(modal: "branch editor" | "history"): Promise<void> {
+	const overlayCounts = () =>
+		browser.executeObsidian(() => ({
+			history: document.querySelectorAll(".mica-versions-modal").length,
+			editor: document.querySelectorAll(".mica-lightbox").length,
+		}));
+	const editorOpen = modal === "branch editor" ? 1 : 0;
+	expect(await overlayCounts()).toEqual({ history: 1, editor: editorOpen });
 	await browser.keys(["Escape"]);
 	await browser.waitUntil(
-		() => browser.executeObsidian((_obs, selector) => !document.querySelector(selector), modal),
-		{ timeout: 8_000, timeoutMsg: `Escape did not close ${modal}` },
+		async () => {
+			const { history, editor } = await overlayCounts();
+			return history === editorOpen && editor === 0;
+		},
+		{ timeout: 8_000, timeoutMsg: `Escape did not close only the ${modal}` },
 	);
 }
 
@@ -768,7 +778,7 @@ describe("runtime contracts (window.mica)", function () {
 		expect(c.delBg).not.toBe("rgba(0, 0, 0, 0)");
 		expect(c.insBg).not.toBe("rgba(0, 0, 0, 0)");
 		expect(c.delBg).not.toBe(c.insBg); // red vs green
-		await dismissModal(".mica-versions-modal");
+		await dismissModal("history");
 	});
 
 	it("branch editor preserves a stored version's CRLF line endings", async function () {
@@ -823,8 +833,8 @@ describe("runtime contracts (window.mica)", function () {
 			return host.micaEditor?.getValue() ?? "";
 		});
 		expect(value).toBe("tab: Main\r\nline one\r\nline two\r\n");
-		await dismissModal(".mica-lightbox");
-		await dismissModal(".mica-versions-modal");
+		await dismissModal("branch editor");
+		await dismissModal("history");
 	});
 
 	it("smart auto-save ignores structural churn, versions only real content", async function () {
