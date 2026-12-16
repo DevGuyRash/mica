@@ -89,10 +89,26 @@ export function setIcon(): void {}
 export async function requestUrl(): Promise<never> {
 	throw new Error("Unexpected icon network call");
 }
+// Release callbacks explicitly, including one copied out before cancellation.
+export const pendingDebounces = new Map<object, () => void>();
 export function debounce<T extends unknown[]>(
 	callback: (...args: T) => void,
 ): ((...args: T) => void) & { cancel(): void } {
-	return Object.assign(callback, { cancel(): void {} });
+	const key = {};
+	return Object.assign(
+		(...args: T): void => {
+			pendingDebounces.set(key, () => {
+				pendingDebounces.delete(key);
+				callback(...args);
+			});
+		},
+		{
+			cancel(): void {
+				observations.events.push("cancel-debounce");
+				pendingDebounces.delete(key);
+			},
+		},
+	);
 }
 export function installQuickEditGlobalListeners(): () => void {
 	return () => undefined;

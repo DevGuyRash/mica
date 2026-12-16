@@ -121,6 +121,9 @@ class MockVault {
 		file.stat.mtime += 1;
 		return text;
 	}
+	async append(file: Host.TFile, content: string): Promise<void> {
+		await this.process(file, (text) => text + content);
+	}
 	async rename(entry: Entry, next: string): Promise<void> {
 		this.writes.push(`rename:${entry.path}:${next}`);
 		const previous = entry.path;
@@ -325,6 +328,95 @@ await check("hot enable initializes once and refreshes already-open views", asyn
 	assert.ok(await hot.plugin.engine.historyStore(hot.note as unknown as ObsidianFile));
 	assert.deepEqual(hot.vault.writes, []);
 	await unload(hot);
+});
+
+await check("background snapshots retain only outstanding debounce handles", async () => {
+	const test = fixture(true);
+	const notes = Array.from({ length: 64 }, (_, i) => {
+		const note = new runtime.TFile(`Note ${i}.md`);
+		test.vault.add(note, "Plain note without a versioned block.\n");
+		return note as unknown as ObsidianFile;
+	});
+	await test.plugin.onload();
+	await flush();
+	const engine = test.plugin.engine;
+	test.vault.reads.length = 0;
+	for (const file of notes) {
+		engine.handleModify(file);
+		engine.handleModify(file);
+	}
+	assert.equal(runtime.pendingDebounces.size, notes.length, "bursts coalesce separately by note");
+	for (const fire of [...runtime.pendingDebounces.values()]) fire();
+	await engine.settled();
+	for (const file of notes) assert.ok(test.vault.reads.includes(file.path));
+	assert.deepEqual(test.vault.writes, []);
+	engine.resetDebouncers();
+	assert.equal(
+		runtime.observations.events.filter((event) => event === "cancel-debounce").length,
+		0,
+		"settings changes must not revisit a vault's worth of spent timers",
+	);
+
+	const file = notes[0];
+	test.vault.reads.length = 0;
+	engine.handleModify(file);
+	const [stale] = runtime.pendingDebounces.values();
+	engine.forgetFile(file.path);
+	engine.handleModify(file);
+	stale();
+	await engine.settled();
+	assert.deepEqual(test.vault.reads, [], "a stale timer cannot start work for its replacement");
+	assert.equal(runtime.pendingDebounces.size, 1);
+	await unload(test);
+	assert.equal(runtime.pendingDebounces.size, 0, "unload still cancels the replacement");
+});
+
+await check("a tabbed image deck versions content but not scaffolding, reordering or renaming", async () => {
+	const test = fixture(true);
+	const file = test.note as unknown as ObsidianFile;
+	const tabs = Array.from({ length: 14 }, (_, i) => `tab: Panel ${i}\n`);
+	const deck = tabs.map((tab, i) => tab + `![[Sample-${i}.png]]\n` + (i < 10 ? `\n![[Sample-${i + 14}.png]]\n` : ""));
+	const setBody = (body: string) =>
+		test.vault.process(test.note, () =>
+			runtime.setNoteId("```mica id=deck\n" + body + "```\n", null, "existing-note"),
+		);
+	await setBody(tabs.join(""));
+	await test.plugin.onload();
+	await flush();
+	const engine = test.plugin.engine;
+	assert.equal((await engine.snapshot(file)).versionsCreated, 0);
+	const original = deck.join("");
+	await setBody(original);
+	assert.deepEqual((await engine.snapshot(file)).blockIds, ["deck"]);
+	const reordered = deck.reverse().join("").replace("Panel 13", "🐉");
+	await setBody(reordered);
+	assert.equal((await engine.snapshot(file)).versionsCreated, 0);
+	const changed = reordered.replace("Sample-23.png", "Edited.png");
+	await setBody(changed);
+	assert.equal((await engine.snapshot(file)).versionsCreated, 1);
+	const { versions } = (await engine.freshState(file)).deck;
+	assert.equal(versions.length, 2);
+	assert.equal(versions[1].parentVersionId, versions[0].versionId);
+	assert.deepEqual(
+		versions.map(({ hash }) => fileAt(test, runtime.objectPaths(hash).plain).text),
+		[original, changed],
+	);
+	assert.equal((await engine.snapshotBlock(file, "deck")).versionsCreated, 0, "a forced identical save is a no-op");
+	await setBody(tabs.join(""));
+	assert.equal((await engine.snapshot(file)).versionsCreated, 1, "clearing existing content is a real change");
+	await unload(test);
+});
+
+await check("a manual first snapshot still accepts an empty tab scaffold", async () => {
+	const test = fixture(true);
+	const file = test.note as unknown as ObsidianFile;
+	await test.vault.process(test.note, () =>
+		runtime.setNoteId("```mica id=deck\ntab: A\ntab: B\n```\n", null, "existing-note"),
+	);
+	await test.plugin.onload();
+	await flush();
+	assert.deepEqual((await test.plugin.engine.snapshotBlock(file, "deck")).blockIds, ["deck"]);
+	await unload(test);
 });
 
 for (const authority of ["mica.json", "mica-data/root.json"]) {

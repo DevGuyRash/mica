@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 import { performance } from "node:perf_hooks";
 import { copyNodes } from "../src/ui/copyPayload.ts";
@@ -9,6 +10,7 @@ import { versionLineageRoute } from "../src/ui/versionLineage.ts";
 import { buildScopeTransition } from "../src/ui/versionTransition.ts";
 import { searchVersions } from "../src/ui/versionWindow.ts";
 import type { Cst, MicaNode } from "../src/wasm/bridge.ts";
+import init, { content_signature, has_content } from "../src/wasm/pkg/mica_core.js";
 
 const MIB = 1024 * 1024;
 const TIME_BUDGET_MS = {
@@ -23,6 +25,20 @@ const TIME_BUDGET_MS = {
 const HEAP_BUDGET_BYTES = 192 * MIB;
 const ARRAY_BUFFER_BUDGET_BYTES = 64 * MIB;
 const RANGE_BUDGET_BYTES = 16 * MIB;
+
+// Use a fresh instance before other calls expand its linear memory. The input
+// crosses WASM, but empty tabs and blank lines need neither an owned tree nor
+// one saved offset per line just to decide whether a version is due.
+const wasm = await init({
+	module_or_path: await readFile(new URL("../src/wasm/pkg/mica_core_bg.wasm", import.meta.url)),
+});
+assert.ok(typeof wasm === "object" && wasm !== null && "memory" in wasm && wasm.memory instanceof WebAssembly.Memory);
+const emptyTabs = "tab: Empty\n".repeat(8192) + "\n".repeat(131072);
+const initialBytes = wasm.memory.buffer.byteLength;
+assert.equal(has_content(emptyTabs), false);
+assert.equal(content_signature(emptyTabs), content_signature(""));
+const growth = wasm.memory.buffer.byteLength - initialBytes;
+assert.ok(growth <= MIB, `empty history probes grew WASM memory by ${growth} bytes for ${emptyTabs.length} bytes`);
 
 interface Measurement<T> {
 	value: T;
