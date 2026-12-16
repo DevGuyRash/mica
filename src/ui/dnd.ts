@@ -226,22 +226,43 @@ function collectSpringChips(scope: Element): SpringTarget[] {
 
 function springTargets(chips: readonly SpringTarget[]): SpringBuckets {
 	const buckets: SpringBuckets = new Map();
+	// Overflowing chips still have full DOM rectangles outside the scrollport.
+	// Index only their visible area; never force layout in the pointer loop.
+	const viewports = new Map<HTMLElement, DOMRect>();
 	for (const target of chips) {
 		if (target.button.classList.contains("is-active")) continue;
+		const rail = target.el.parentElement;
+		if (!rail) continue;
+		let viewport = viewports.get(rail);
+		if (!viewport) {
+			const box = rail.getBoundingClientRect();
+			viewport = new DOMRect(
+				box.left + rail.clientLeft,
+				box.top + rail.clientTop,
+				rail.clientWidth,
+				rail.clientHeight,
+			);
+			viewports.set(rail, viewport);
+		}
 		const rect = target.el.getBoundingClientRect();
-		target.left = rect.left;
-		target.top = rect.top;
-		target.right = rect.right;
-		target.bottom = rect.bottom;
-		for (let y = Math.floor(rect.top / SPRING_BUCKET_PX); y <= Math.floor(rect.bottom / SPRING_BUCKET_PX); y++) {
+		target.left = Math.max(rect.left, viewport.left);
+		target.top = Math.max(rect.top, viewport.top);
+		target.right = Math.min(rect.right, viewport.right);
+		target.bottom = Math.min(rect.bottom, viewport.bottom);
+		if (target.left >= target.right || target.top >= target.bottom) continue;
+		for (
+			let y = Math.floor(target.top / SPRING_BUCKET_PX);
+			y <= Math.floor(target.bottom / SPRING_BUCKET_PX);
+			y++
+		) {
 			let row = buckets.get(y);
 			if (!row) {
 				row = new Map();
 				buckets.set(y, row);
 			}
 			for (
-				let x = Math.floor(rect.left / SPRING_BUCKET_PX);
-				x <= Math.floor(rect.right / SPRING_BUCKET_PX);
+				let x = Math.floor(target.left / SPRING_BUCKET_PX);
+				x <= Math.floor(target.right / SPRING_BUCKET_PX);
 				x++
 			) {
 				const entries = row.get(x) ?? [];
@@ -257,7 +278,7 @@ function springTargetAt(d: ActiveDrag, x: number, y: number): SpringTarget | nul
 	const candidates = d.springTargets.get(Math.floor(y / SPRING_BUCKET_PX))?.get(Math.floor(x / SPRING_BUCKET_PX));
 	if (!candidates) return null;
 	for (const target of candidates) {
-		if (x >= target.left && x <= target.right && y >= target.top && y <= target.bottom) return target;
+		if (x >= target.left && x < target.right && y >= target.top && y < target.bottom) return target;
 	}
 	return null;
 }

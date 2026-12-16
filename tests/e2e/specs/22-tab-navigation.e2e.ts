@@ -417,6 +417,64 @@ describe("Mica tab navigation", function () {
 			}
 		});
 	});
+
+	it("spring-loads only visible tab targets when dragging across a clipped index", async function () {
+		await withDeckPane(async (wide) => {
+			const path = "Clipped spring targets.md";
+			await seedAndOpenNote(path, deck("spring-target", 32), { mode: "live", overwriteExisting: true });
+			await mount(path, "live", 32, 750);
+			if (wide) await showIndex();
+			await centerList();
+			// A clipped chip still has a DOM rectangle. Hold over that rectangle
+			// outside the rail, then over a visibly hit-testable chip in the rail.
+			const points = await browser.executeObsidian((_, q) => {
+				const rail = document.querySelector<HTMLElement>(q)!;
+				const bounds = rail.getBoundingClientRect();
+				const vertical = rail.getAttribute("aria-orientation") === "vertical";
+				const chips = Array.from(rail.querySelectorAll<HTMLElement>(".mica-tab-chip"));
+				const boxes = chips.map((el) => el.getBoundingClientRect());
+				const first = boxes[0];
+				const start = { x: Math.round(first.left + 8), y: Math.round(first.top + first.height / 2) };
+				const hidden = boxes.findIndex((r) => (vertical ? r.top >= bounds.bottom : r.left >= bounds.right));
+				if (hidden < 2) throw new Error("Expected both visible and fully clipped tab chips");
+				const point = (r: DOMRect) => ({
+					x: Math.round(r.left + Math.min(r.width / 2, 16)),
+					y: Math.round(r.top + r.height / 2),
+				});
+				const visible = point(boxes[1]),
+					clipped = point(boxes[hidden]);
+				const hit = ({ x, y }: typeof visible) => document.elementFromPoint(x, y)?.closest(".mica-tab-chip");
+				if (hit(visible) !== chips[1] || hit(clipped) || clipped.x >= innerWidth || clipped.y >= innerHeight)
+					throw new Error("The native fixture needs one visible and one clipped target inside the window");
+				return { start, visible, clipped };
+			}, nav);
+			const selection = () =>
+				browser.executeObsidian((_, q) => {
+					const rail = document.querySelector(q)!;
+					return {
+						dragging: document.body.hasClass("mica-dnd-active"),
+						selected: Array.from(rail.querySelectorAll(".mica-tab-btn")).findIndex((el) =>
+							el.classList.contains("is-active"),
+						),
+					};
+				}, nav);
+			const pointer = () => browser.action("pointer", { id: "clipped-spring" });
+			await pointer()
+				.move(points.start)
+				.down()
+				.move({ ...points.clipped, duration: 140 })
+				.pause(450)
+				.perform(true);
+			expect(await selection()).toEqual({ dragging: true, selected: 0 });
+			await pointer()
+				.move({ ...points.visible, duration: 100 })
+				.perform(true);
+			await browser.waitUntil(async () => (await selection()).selected === 1, {
+				timeoutMsg: "A visible chip did not switch panels while dragging",
+			});
+			await browser.keys("Escape");
+		});
+	});
 	it("accepts a touch swipe on a tab label without moving a tab", async function () {
 		const file = "Touch navigation.md";
 		const source = deck("touch-nav", 32);

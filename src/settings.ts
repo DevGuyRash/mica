@@ -331,32 +331,38 @@ export class MicaSettingTab extends PluginSettingTab {
 		return this.settingGroups();
 	}
 
-	// The gallery and the three action lists stay interactive while Settings
-	// saves. Serialize their whole-layout writes so a late rejection can't
-	// roll back a newer selection, even when the user changes tabs.
+	// A catalog edit changes both the button definitions and their placement.
+	// Apply each edit to the last committed state, never to an earlier snapshot.
 	private choiceWrites: Promise<boolean> = Promise.resolve(true);
 
-	private saveChoice<K extends "theme" | "toolbarLayout" | "dockActionLayout" | "hiddenSectionActions">(
+	private saveChoice<K extends "theme" | "dockActionLayout" | "hiddenSectionActions">(
 		key: K,
 		value: MicaSettings[K],
 	): Promise<boolean> {
+		return this.writeChoice(key, (settings) => {
+			settings[key] = value;
+		});
+	}
+
+	private writeChoice<
+		K extends "theme" | "toolbarLayout" | "dockActionLayout" | "hiddenSectionActions" | "customTools",
+	>(key: K, edit: (settings: MicaSettings) => void): Promise<boolean> {
 		const plugin = this.micaPlugin;
 		this.choiceWrites = this.choiceWrites.then(async () => {
 			const settings = plugin.settings;
 			const before = settings[key];
-			settings[key] = value;
+			const beforeLayout = settings.toolbarLayout;
 			try {
+				edit(settings);
 				await commitSetting(plugin, key);
 				return true;
 			} catch (error) {
-				if (settings[key] === value) {
-					settings[key] = before;
-					applyPreference(plugin, key);
-				}
+				settings[key] = before;
+				if (key === "customTools") settings.toolbarLayout = beforeLayout;
+				applyPreference(plugin, key);
 				const detail = error instanceof Error ? error.message : String(error);
-				new Notice(
-					`Mica: could not save the ${key === "theme" ? "theme" : "action layout"}. Try again. ${detail}`,
-				);
+				const subject = key === "theme" ? "theme" : key === "customTools" ? "custom button" : "action layout";
+				new Notice(`Mica: could not save the ${subject}. Try again. ${detail}`);
 				return false;
 			}
 		});
@@ -1287,12 +1293,13 @@ export class MicaSettingTab extends PluginSettingTab {
 
 	private renderToolbarEditor(containerEl: HTMLElement): void {
 		const s = this.micaPlugin.settings;
+		const catalog = s.customTools;
 		actionComposer(containerEl, {
 			className: "mica-toolbar-action-editor",
 			options: [
 				{ id: "|", icon: "separator-vertical", label: "Separator" },
 				...builtinTools(),
-				...s.customTools.map((c) => ({ id: "custom:" + c.id, icon: c.icon || "sparkles", label: c.name })),
+				...catalog.map((c) => ({ id: "custom:" + c.id, icon: c.icon || "sparkles", label: c.name })),
 			],
 			current: s.toolbarLayout,
 			defaults: DEFAULT_TOOLBAR_LAYOUT,
@@ -1304,8 +1311,61 @@ export class MicaSettingTab extends PluginSettingTab {
 			reset: "Reset to the default layout",
 			move: ["Move up", "Move down"],
 			repeat: "|",
-			save: (layout) => this.saveChoice("toolbarLayout", layout),
+			save: (layout) => this.saveToolbar(layout, catalog),
 		});
+	}
+
+	private async saveToolbar(layout: string[], catalog: CustomTool[]): Promise<boolean> {
+		let stale = false;
+		const saved = await this.writeChoice("toolbarLayout", (settings) => {
+			if (catalog === settings.customTools) {
+				settings.toolbarLayout = layout;
+				return;
+			}
+			// The editor was still displaying the previous catalog. Don't bring
+			// back a deleted button or discard one the user never saw in this list.
+			stale = true;
+			const placed = new Set(layout);
+			const known = new Set(catalog.map((tool) => "custom:" + tool.id));
+			const current = new Set(settings.customTools.map((tool) => "custom:" + tool.id));
+			settings.toolbarLayout = [
+				...layout.filter((id) => !known.has(id) || current.has(id)),
+				...settings.toolbarLayout.filter((id) => current.has(id) && !known.has(id) && !placed.has(id)),
+			];
+		});
+		if (stale) this.refreshSettings();
+		return saved;
+	}
+
+	private async changeTools(edit: (s: MicaSettings) => void): Promise<boolean> {
+		const saved = await this.writeChoice("customTools", edit);
+		if (saved) this.refreshSettings();
+		return saved;
+	}
+
+	private openCustomTool(existing: CustomTool | null): void {
+		new CustomToolModal(this.micaPlugin, existing, (draft) =>
+			this.changeTools((s) => {
+				if (existing) {
+					if (!s.customTools.some((tool) => tool.id === existing.id))
+						throw new Error("This button no longer exists.");
+					s.customTools = s.customTools.map((tool) =>
+						tool.id === existing.id ? { ...draft, id: existing.id } : tool,
+					);
+					return;
+				}
+				const base =
+					draft.name
+						.toLowerCase()
+						.replace(/[^a-z0-9]+/g, "-")
+						.replace(/(^-|-$)/g, "") || "button";
+				const ids = new Set(s.customTools.map((tool) => tool.id));
+				let id = base;
+				for (let suffix = 2; ids.has(id); suffix++) id = `${base}-${suffix}`;
+				s.customTools = [...s.customTools, { ...draft, id, icon: draft.icon || "sparkles" }];
+				s.toolbarLayout = [...s.toolbarLayout, `custom:${id}`];
+			}),
+		).open();
 	}
 
 	private customToolDefinitions(): MicaSettingDefinition[] {
@@ -1321,7 +1381,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			(setting) => {
 				setting.addButton((b) =>
 					b.setButtonText("New custom button…").onClick(() => {
-						new CustomToolModal(this.micaPlugin, null, () => this.refreshSettings()).open();
+						this.openCustomTool(null);
 					}),
 				);
 			},
@@ -1339,7 +1399,7 @@ export class MicaSettingTab extends PluginSettingTab {
 								.setIcon("pencil")
 								.setTooltip("Edit")
 								.onClick(() => {
-									new CustomToolModal(this.micaPlugin, tool, () => this.refreshSettings()).open();
+									this.openCustomTool(tool);
 								}),
 						)
 						.addExtraButton((b) =>
@@ -1347,10 +1407,10 @@ export class MicaSettingTab extends PluginSettingTab {
 								.setIcon("trash-2")
 								.setTooltip("Delete")
 								.onClick(async () => {
-									s.customTools = s.customTools.filter((t) => t.id !== tool.id);
-									s.toolbarLayout = s.toolbarLayout.filter((id) => id !== `custom:${tool.id}`);
-									await commitSetting(this.micaPlugin, "customTools");
-									this.refreshSettings();
+									await this.changeTools((s) => {
+										s.customTools = s.customTools.filter((t) => t.id !== tool.id);
+										s.toolbarLayout = s.toolbarLayout.filter((id) => id !== `custom:${tool.id}`);
+									});
 								}),
 						);
 				},
@@ -1368,9 +1428,9 @@ class CustomToolModal extends Modal {
 	private surface: "markdown" | "code" | "both";
 
 	constructor(
-		private readonly plugin: MicaPlugin,
+		plugin: MicaPlugin,
 		private readonly existing: CustomTool | null,
-		private readonly onDone: () => void,
+		private readonly save: (draft: Omit<CustomTool, "id">) => Promise<boolean>,
 	) {
 		super(plugin.app);
 		this.name = existing?.name ?? "";
@@ -1457,33 +1517,18 @@ class CustomToolModal extends Modal {
 							new Notice(`“${this.icon}” is not an available Lucide icon in this Obsidian version.`);
 							return;
 						}
-						const s = this.plugin.settings;
-						if (this.existing) {
-							this.existing.name = name;
-							this.existing.icon = this.icon;
-							this.existing.template = this.template;
-							this.existing.surface = this.surface;
-						} else {
-							const base =
-								name
-									.toLowerCase()
-									.replace(/[^a-z0-9]+/g, "-")
-									.replace(/(^-|-$)/g, "") || "button";
-							const ids = new Set(s.customTools.map((tool) => tool.id));
-							let id = base;
-							for (let suffix = 2; ids.has(id); suffix++) id = `${base}-${suffix}`;
-							s.customTools.push({
-								id,
+						b.setDisabled(true);
+						try {
+							const saved = await this.save({
 								name,
-								icon: this.icon || "sparkles",
+								icon: this.icon,
 								template: this.template,
 								surface: this.surface,
 							});
-							s.toolbarLayout.push(`custom:${id}`);
+							if (saved) this.close();
+						} finally {
+							b.setDisabled(false);
 						}
-						await commitSetting(this.plugin, "customTools");
-						this.close();
-						this.onDone();
 					}),
 			);
 	}

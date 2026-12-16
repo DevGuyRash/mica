@@ -108,10 +108,17 @@ async function toggleMode() {
 
 // Interrupt just one real plugin write, leaving Settings and the entire UI
 // intact. In particular the second click must cross the persistence boundary.
+type TestSettings = {
+	theme: string;
+	hiddenSectionActions: string[];
+	toolbarLayout: string[];
+	customTools: { id: string }[];
+};
 type TestPlugin = {
+	releaseTestWrite?: () => void;
 	saveData(data: unknown): Promise<void>;
-	loadData(): Promise<{ theme: string; hiddenSectionActions: string[] } | null>;
-	settings: { theme: string; hiddenSectionActions: string[] };
+	loadData(): Promise<TestSettings | null>;
+	settings: TestSettings;
 };
 type TestApp = { plugins: { getPlugin(id: string): TestPlugin } };
 async function rejectNextWrite() {
@@ -296,6 +303,123 @@ describe("Mica appearance", function () {
 			await $(hidden).click();
 			await $(editor + ' button[aria-label="Show selected action"]').click();
 		});
+	});
+
+	it("keeps a newly created button placed and a deleted button removed across overlapping toolbar saves", async function () {
+		const toolbar = ".mica-toolbar-action-editor";
+		const expected = "custom:queued-insert";
+		const main = await browser.getWindowHandle();
+		const read = () =>
+			browser.executeObsidian(async ({ app }) => {
+				const plugin = (app as unknown as TestApp).plugins.getPlugin("mica");
+				const saved = await plugin.loadData();
+				return {
+					layout: plugin.settings.toolbarLayout,
+					tools: plugin.settings.customTools.map((tool) => tool.id),
+					savedLayout: saved?.toolbarLayout,
+					savedTools: saved?.customTools.map((tool) => tool.id),
+				};
+			});
+		const original = await read();
+		const release = async () => {
+			if ((await browser.getWindowHandle()) !== main) await browser.switchToWindow(main);
+			await browser.executeObsidian(({ app }) => {
+				const plugin = (app as unknown as TestApp).plugins.getPlugin("mica");
+				plugin.releaseTestWrite?.();
+				delete plugin.releaseTestWrite;
+			});
+		};
+		// Hold an actual successful write just before the caller sees it
+		// finish. Exercise both orderings without racing a clock.
+		const holdWrite = () =>
+			browser.executeObsidian(({ app }) => {
+				const plugin = (app as unknown as TestApp).plugins.getPlugin("mica");
+				const save = plugin.saveData;
+				const gate = new Promise<void>((resolve) => {
+					plugin.releaseTestWrite = () => {
+						plugin.saveData = save;
+						resolve();
+					};
+				});
+				plugin.saveData = async (data) => {
+					plugin.saveData = save;
+					await save.call(plugin, data);
+					await gate;
+				};
+			});
+		const removeButton = (required = true) =>
+			browser.execute((expectRow) => {
+				const row = Array.from(document.querySelectorAll(".setting-item-name")).find(
+					(el) => el.textContent === "Queued insert",
+				);
+				const remove = row?.closest(".setting-item")?.querySelector<HTMLElement>('[aria-label="Delete"]');
+				if (!remove && expectRow) throw Error("Custom button delete control missing");
+				remove?.click();
+			}, required);
+		await holdWrite();
+		try {
+			await withGallery(async () => {
+				const settings = await browser.getWindowHandle();
+				await $(toolbar + " .mica-ribbon-pane:first-child .mica-ribbon-item").click();
+				const add = $(toolbar + ' button[aria-label="Add selected"]');
+				await add.click();
+				await add.click();
+				await $("button=New custom button…").click();
+				const dialog = '.modal:has(textarea[placeholder*="{selection}"])';
+				if (!(await $(dialog).isExisting()) && settings !== main) await browser.switchToWindow(main);
+				await $(dialog + " input[type=text]").setValue("Queued insert");
+				await $(dialog + " textarea.mica-settings-wide").setValue("markdown");
+				await $(dialog + " button.mod-cta").click();
+				await release();
+				if (settings !== main) await browser.switchToWindow(settings);
+				await browser.waitUntil(async () => !(await $(dialog).isExisting()), {
+					timeoutMsg: "Custom button did not finish saving",
+				});
+			});
+			const layout = [...original.layout, "|", "|", expected];
+			await browser.waitUntil(async () => (await read()).savedTools?.includes("queued-insert") === true);
+			const actual = await read();
+			expect(actual.tools).toEqual([...original.tools, "queued-insert"]);
+			expect(actual.savedTools).toEqual(actual.tools);
+			expect(actual.layout).toEqual(layout);
+			expect(actual.savedLayout).toEqual(layout);
+
+			// A failed delete must roll the definition and placement back
+			// together. Retry with an edit made from the still-visible list.
+			await rejectNextWrite();
+			await withGallery(removeButton);
+			expect(await read()).toEqual(actual);
+			await holdWrite();
+			await withGallery(async () => {
+				await removeButton();
+				await $(toolbar + " .mica-ribbon-pane:first-child .mica-ribbon-item").click();
+				await $(toolbar + ' button[aria-label="Add selected"]').click();
+				await release();
+			});
+			const finalLayout = [...original.layout, "|", "|", "|"];
+			await browser.waitUntil(
+				async () => {
+					const result = await read();
+					return (
+						result.savedLayout?.length === finalLayout.length &&
+						!result.savedTools?.includes("queued-insert")
+					);
+				},
+				{ timeoutMsg: "Saving the toolbar after removal lost the pending action" },
+			);
+			expect(await read()).toEqual({
+				layout: finalLayout,
+				savedLayout: finalLayout,
+				tools: original.tools,
+				savedTools: original.tools,
+			});
+		} finally {
+			await release();
+			await withGallery(async () => {
+				await removeButton(false);
+				await $(toolbar + ' button[aria-label="Reset to the default layout"]').click();
+			});
+		}
 	});
 	it("moves dock controls and only repeats separators in the editor toolbar", async function () {
 		const dock = ".mica-dock-action-editor";
