@@ -1156,12 +1156,16 @@ function rerender(cst: Cst, el: HTMLElement, ctx: RenderCtx): void {
 
 /** Responsive actions may live in the overflow menu. Use its button as
  * the return point if the direct action is hidden or was rebuilt. */
-function blockToolAnchor(root: HTMLElement, id: "navigator" | "appearance"): HTMLElement {
+function blockToolAnchor(root: HTMLElement, id: "navigator" | "appearance"): () => HTMLElement {
 	const focused = root.ownerDocument.activeElement as HTMLElement | null;
-	if (focused?.matches(`[data-mica-action="${id}"], [data-mica-dock-action="${id}"]`)) return focused;
-	const primary = root.querySelector<HTMLElement>(`.mica-head [data-mica-action="${id}"]`);
-	if (primary?.getClientRects().length) return primary;
-	return root.querySelector<HTMLElement>('.mica-head [data-mica-responsive-role="overflow"]') ?? root;
+	const original = focused?.matches(`[data-mica-action="${id}"], [data-mica-dock-action="${id}"]`) ? focused : null;
+	// Unfolding can replace the header while the navigator remains open.
+	return () => {
+		if (original?.getClientRects().length) return original;
+		const primary = root.querySelector<HTMLElement>(`.mica-head [data-mica-action="${id}"]`);
+		if (primary?.getClientRects().length) return primary;
+		return root.querySelector<HTMLElement>('.mica-head [data-mica-responsive-role="overflow"]') ?? root;
+	};
 }
 
 function panelHeading(panel: HTMLElement, title: string, closeLabel: string, onClose: () => void): HTMLElement {
@@ -1217,7 +1221,7 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx): void {
 		pop.remove();
 		ownerDocument.removeEventListener("pointerdown", onOut, true);
 		ownerDocument.removeEventListener("keydown", onKey, true);
-		if (restore && anchor.isConnected) anchor.focus({ preventScroll: true });
+		if (restore) anchor().focus({ preventScroll: true });
 		if (closeActiveNavigator === dismiss) closeActiveNavigator = null;
 	};
 	closeActiveNavigator = dismiss;
@@ -1648,7 +1652,7 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 	};
 	const returnToBlock = (): void => {
 		done();
-		if (anchor.isConnected) anchor.focus({ preventScroll: true });
+		anchor().focus({ preventScroll: true });
 	};
 	pop.micaClose = done;
 	if (ctx.ui) ctx.ui.appearanceCleanup = done;
@@ -2862,6 +2866,11 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				"data-position": String(k + 1),
 			},
 		});
+		if (ctx.editable)
+			setIcon(
+				btn.createSpan({ cls: "mica-tab-grip", attr: { "aria-hidden": "true", title: "Drag to reorder" } }),
+				"grip-vertical",
+			);
 		if (icon)
 			setMicaIcon(
 				btn.createSpan({ cls: "mica-tab-icon" }),
@@ -2890,10 +2899,12 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				className: ctx.showTabActionMenuOnHover === false ? "mica-tab-menu-hidden" : "mica-tab-menu-hover",
 			},
 		);
-		if (ctx.showTabActionMenuOnHover === false) {
-			tabMenu?.element
+		// Keep one Tab stop per tablist. The active tab owns its context menu.
+		if (tabMenu) {
+			tabMenu.element
 				.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')
 				?.setAttribute("tabindex", "-1");
+			btn.setAttribute("aria-keyshortcuts", "Shift+F10");
 		}
 		btn.addEventListener("keydown", (event) => {
 			if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;

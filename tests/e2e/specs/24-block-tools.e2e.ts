@@ -4,7 +4,7 @@ import { clickLatestMenuItem, seedAndOpenNote } from "../helpers";
 const appearance = ".mica-appearance";
 const navigator = '.mica-navpop[aria-label="Block navigator"]';
 
-async function showTool(id: string, title: string, selector: string) {
+async function showTool(id: string, title: string, selector: string, folded = false) {
 	const file = "Tools-" + id + ".md";
 	const block = '.mica-lp[data-mica-block-id="tool-' + id + '"]';
 	const source = [
@@ -28,6 +28,17 @@ async function showTool(id: string, title: string, selector: string) {
 		card.style.width = "320px";
 		card.style.maxWidth = "100%";
 	}, block);
+	if (folded) {
+		const strip = block + " .mica-tab-nav-sticky";
+		await $(strip).moveTo();
+		const fold = $(strip + ' [data-mica-action="fold"]');
+		if (await fold.isDisplayed()) await fold.click();
+		else {
+			await $(strip + ' [data-mica-actions~="fold"]').click();
+			await clickLatestMenuItem("Fold this tab group");
+		}
+		await $(block + " .mica-fold-bar").waitForDisplayed();
+	}
 	await $(head).moveTo();
 	const direct = $(head + ' [data-mica-action="' + id + '"]');
 	if (await direct.isDisplayed()) await direct.click();
@@ -89,7 +100,7 @@ describe("Mica block tools", function () {
 		expect(current).toBe(source);
 	});
 	it("navigates with the keyboard and has a visible dismissal target", async function () {
-		const { block } = await showTool("navigator", "Block navigator", navigator);
+		const { block } = await showTool("navigator", "Block navigator", navigator, true);
 		await $(navigator + " .mica-nav-row:focus").waitForExist();
 		await browser.keys("End");
 		await browser.keys("Enter");
@@ -106,6 +117,50 @@ describe("Mica block tools", function () {
 		expect(await close.isDisplayed()).toBe(true);
 		await close.click();
 		await $(navigator).waitForExist({ reverse: true });
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					(_, root) =>
+						!!document.activeElement?.closest(root + " .mica-head") &&
+						!!document.activeElement?.getClientRects().length,
+					block,
+				),
+			{ timeout: 1800, timeoutMsg: "Navigator must return focus to the rebuilt toolbar after unfolding" },
+		);
+	});
+	it("returns to More tools after keyboard navigation into a nested picker", async function () {
+		const file = "Nested picker.md";
+		const source = "Intro.\n\n```mica id=nested-picker\ntab: Main\nUntouched text\n```\n";
+		await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
+		const root = '.mica-lp[data-mica-block-id="nested-picker"]';
+		const more = root + " .mica-toolbar-more";
+		await $(root + " .mica-region.is-editable").click();
+		await $(root + " .mica-toolbar").waitForDisplayed();
+		await browser.executeObsidian((_, q) => {
+			const bar = document.querySelector<HTMLElement>(q + " .mica-toolbar")!;
+			bar.style.width = "120px";
+			window.dispatchEvent(new Event("resize"));
+		}, root);
+		await $(more).waitForDisplayed();
+		const focus = async (selector: string) =>
+			browser.executeObsidian((_, q) => {
+				document.querySelector<HTMLElement>(q)!.focus();
+			}, selector);
+		await focus(more);
+		await browser.keys("Enter");
+		const table = '.mica-overflow-panel button[aria-label="Table…"]';
+		await $(table).waitForDisplayed();
+		await focus(table);
+		await browser.keys("Enter");
+		await $(".mica-table-picker").waitForDisplayed();
+		const entered = await $(".mica-table-cell").isFocused();
+		await browser.keys("Escape");
+		await $(".mica-table-picker").waitForExist({ reverse: true });
+		expect({
+			entered,
+			restored: await $(more).isFocused(),
+			expanded: await $(more).getAttribute("aria-expanded"),
+		}).toEqual({ entered: true, restored: true, expanded: "false" });
 	});
 
 	it("distinguishes a first snapshot from a saved version and does not offer a nonexistent restore", async function () {

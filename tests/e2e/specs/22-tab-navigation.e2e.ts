@@ -88,6 +88,34 @@ async function geometry() {
 	}, root);
 }
 
+const nav = root + ' [role="tablist"]';
+const toggle = root + ' [data-mica-action="tab-index"]';
+async function withDeckPane(check: (wide: boolean) => Promise<void>) {
+	const { wide, reopen } = await browser.executeObsidian(({ app }) => {
+		const left = app.workspace.leftSplit;
+		const wide = innerWidth >= 800;
+		const reopen = wide && !left.collapsed;
+		if (reopen) left.collapse();
+		return { wide, reopen };
+	});
+	try {
+		await check(wide);
+	} finally {
+		await browser.releaseActions();
+		if (reopen) await browser.executeObsidian(({ app }) => app.workspace.leftSplit.expand());
+	}
+}
+async function showIndex() {
+	await $(toggle).waitForDisplayed();
+	await $(toggle).click();
+	await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
+}
+async function centerList() {
+	await browser.executeObsidian((_, selector) => {
+		document.querySelector(selector)!.scrollIntoView({ block: "center" });
+	}, nav);
+}
+
 describe("Mica tab navigation", function () {
 	for (const mode of ["preview", "live"] as const) {
 		it("reaches a late duplicate by title and position in " + mode, async function () {
@@ -148,7 +176,14 @@ describe("Mica tab navigation", function () {
 		const file = "TabMany.md";
 		await seedAndOpenNote(file, deck("nav-many", 125), { mode: "preview", overwriteExisting: true });
 		await mount(file, "preview", 125, 390);
-		await $(control).click();
+		await browser.executeObsidian(
+			(_, selector) =>
+				document.querySelector<HTMLElement>(selector + ' [role="tab"][aria-selected="true"]')!.focus(),
+			root,
+		);
+		await browser.keys("Tab");
+		expect((await geometry()).focus).toBe("picker");
+		await browser.keys("Enter");
 		const next = picker + ' [data-mica-page="next"]';
 		const previous = picker + ' [data-mica-page="previous"]';
 		await $(next).click();
@@ -180,24 +215,15 @@ describe("Mica tab navigation", function () {
 		const file = "TabIndex.md";
 		const source = deck("nav-index", 14);
 		await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
-		const reopen = await browser.executeObsidian(({ app }) => {
-			const left = app.workspace.leftSplit;
-			if (left.collapsed || innerWidth < 800) return false;
-			left.collapse();
-			return true;
-		});
-		try {
+		await withDeckPane(async (wide) => {
 			await mount(file, "live", 14, 750);
-			const toggle = root + ' [data-mica-action="tab-index"]';
-			const nav = root + ' [role="tablist"]';
-			if (await browser.executeObsidian(() => innerWidth < 800)) {
+
+			if (!wide) {
 				expect(await $(toggle).isDisplayed()).toBe(false);
 				expect((await geometry()).hit).toBe(true);
 				return;
 			}
-			await $(toggle).waitForDisplayed({ timeout: 2400 });
-			await $(toggle).click();
-			await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
+			await showIndex();
 			const fronts = () =>
 				browser.executeObsidian((_, selector) => {
 					const group = document.querySelector<HTMLElement>(selector)!;
@@ -239,48 +265,42 @@ describe("Mica tab navigation", function () {
 					app.workspace.getActiveViewOfType(obsidian.MarkdownView)?.getViewData(),
 				),
 			).toBe(source);
-		} finally {
-			if (reopen) await browser.executeObsidian(({ app }) => app.workspace.leftSplit.expand());
-		}
+		});
 	});
 
 	it("reorders tabs along the visible axis and commits their associated panels", async function () {
 		const file = "Reorder deck.md";
 		const source = deck("nav-reorder", 5);
 		await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
-		const reopen = await browser.executeObsidian(({ app }) => {
-			const left = app.workspace.leftSplit;
-			if (left.collapsed || innerWidth < 800) return false;
-			left.collapse();
-			return true;
-		});
-		try {
+		await withDeckPane(async (wide) => {
 			await mount(file, "live", 5, 750);
-			const nav = root + ' [role="tablist"]';
-			const toggle = root + ' [data-mica-action="tab-index"]';
-			const showSide = await browser.executeObsidian(() => innerWidth >= 800);
-			if (showSide) {
-				await $(toggle).waitForDisplayed();
-				await $(toggle).click();
-				await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
-			}
+
+			if (wide) await showIndex();
+			await centerList();
 			const points = await browser.executeObsidian(
 				(_, q, vertical) => {
 					const [first, second] = Array.from(
 						document.querySelectorAll<HTMLElement>(q + " .mica-tab-chip"),
 						(chip) => chip.getBoundingClientRect(),
 					);
-					const start = { x: Math.round(first.left + 8), y: Math.round(first.top + first.height / 2) };
+					const grip = document.querySelector(q + " .mica-tab-grip")!.getBoundingClientRect();
+					const touch = matchMedia("(any-pointer: coarse)").matches;
+					const start = touch
+						? { x: Math.round(grip.x + grip.width / 2), y: Math.round(grip.y + grip.height / 2) }
+						: { x: Math.round(first.left + 8), y: Math.round(first.top + first.height / 2) };
 					const end = vertical
 						? { x: Math.round(second.left + second.width / 2), y: Math.round(second.bottom + 1) }
 						: { x: Math.round(second.right + 1), y: start.y };
-					return { start, end };
+					return { start, end, touch };
 				},
 				nav,
-				showSide,
+				wide,
 			);
 			await browser
-				.action("pointer")
+				.action("pointer", {
+					id: "reorder-tabs",
+					parameters: { pointerType: points.touch ? "touch" : "mouse" },
+				})
 				.move(points.start)
 				.down()
 				.move({ ...points.end, duration: 300 })
@@ -301,9 +321,186 @@ describe("Mica tab navigation", function () {
 				timeout: 8500,
 				timeoutMsg: "The visual reorder did not commit intact tab content to both editor and disk",
 			});
-		} finally {
-			if (reopen) await browser.executeObsidian(({ app }) => app.workspace.leftSplit.expand());
-		}
+		});
+	});
+
+	it("uses the visible insertion gap after a wheel scroll during a tab drag", async function () {
+		await withDeckPane(async (wide) => {
+			const axes = wide ? ["row", "side"] : ["row"];
+			for (const axis of axes) {
+				const side = axis === "side";
+				const file = "Rail drag " + axis + ".md";
+				const source = deck("drag-" + axis, 32);
+				await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
+				await mount(file, "live", 32, 750);
+				if (side) await showIndex();
+				const measure = () =>
+					browser.executeObsidian(
+						(_, q, vertical) => {
+							const list = document.querySelector<HTMLElement>(q)!;
+							const chips = list.querySelectorAll<HTMLElement>(".mica-tab-chip");
+							const first = chips[0].getBoundingClientRect(),
+								eighth = chips[7].getBoundingClientRect();
+							const edge = (box: DOMRect) => Math.round(vertical ? box.bottom : box.right);
+							const start = {
+								x: Math.round(first.left + 8),
+								y: Math.round(first.top + first.height / 2),
+							};
+							const gap = vertical
+								? { x: Math.round(first.left + first.width / 2), y: edge(first) + 1 }
+								: { x: edge(first) + 1, y: start.y };
+							return {
+								start,
+								gap,
+								delta: edge(eighth) - edge(first),
+								target: edge(eighth),
+								dragging: document.body.hasClass("mica-dnd-active"),
+							};
+						},
+						nav,
+						side,
+					);
+				await centerList();
+				const before = await measure();
+				// Hold the source over the next gap. Bring the eighth tab under
+				// the same pointer and release without another pointermove.
+				await browser
+					.action("pointer", { id: "held-tab" })
+					.move(before.start)
+					.down()
+					.move({ ...before.gap, duration: 220 })
+					.perform(true);
+				await browser.waitUntil(async () => (await measure()).dragging);
+				await browser
+					.action("wheel")
+					.scroll({ origin: $(nav), x: 0, y: 0, deltaX: 0, deltaY: before.delta, duration: 0 })
+					.perform(true);
+				const gap = side ? before.gap.y : before.gap.x;
+				await browser.waitUntil(async () => Math.abs((await measure()).target + 1 - gap) <= 1, {
+					timeout: 3300,
+					timeoutMsg: "The eighth tab did not reach the held pointer in the " + axis,
+				});
+				await browser.waitUntil(
+					() =>
+						browser.executeObsidian(
+							(_, vertical, position) => {
+								const bar = document.querySelector(".mica-drop-indicator")?.getBoundingClientRect();
+								return (
+									!!bar &&
+									Math.abs((vertical ? bar.y + bar.height / 2 : bar.x + bar.width / 2) - position) < 4
+								);
+							},
+							side,
+							gap,
+						),
+					{
+						timeout: 2000,
+						timeoutMsg: "Drop marker should follow the visible gap after scrolling in " + axis,
+					},
+				);
+				await browser.action("pointer", { id: "held-tab" }).up().perform();
+				await browser.waitUntil(
+					() =>
+						browser.executeObsidian(async ({ app, obsidian }) => {
+							const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView)!;
+							const editor = view.getViewData();
+							return (
+								!!view.file &&
+								editor === (await app.vault.read(view.file)) &&
+								/tab: Challenge 8\s+Panel 8 content\s+tab: Overview\s+Panel 1 content\s+tab: Lighting\s+Panel 9 content/.test(
+									editor,
+								)
+							);
+						}),
+					{ timeout: 5500, timeoutMsg: "The drop missed the visible gap after tab 8 in the " + axis },
+				);
+			}
+		});
+	});
+	it("accepts a touch swipe on a tab label without moving a tab", async function () {
+		const file = "Touch navigation.md";
+		const source = deck("touch-nav", 32);
+		await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
+		await withDeckPane(async (wide) => {
+			await mount(file, "live", 32, 750);
+
+			const side = wide;
+			if (side) await showIndex();
+			await centerList();
+			const swipe = await browser.executeObsidian(
+				(_, selector, vertical) => {
+					const list = document.querySelector<HTMLElement>(selector)!;
+					const rect = list.getBoundingClientRect();
+					const labels = Array.from(list.querySelectorAll<HTMLElement>(".mica-tab-title"), (el) =>
+						el.getBoundingClientRect(),
+					);
+					const label = labels
+						.filter(
+							(box) =>
+								box.right <= Math.min(rect.right, innerWidth - 5) &&
+								box.left >= Math.max(rect.left, 5) &&
+								box.top >= Math.max(rect.top, 5) &&
+								box.bottom <= Math.min(rect.bottom, innerHeight - 10),
+						)
+						.at(-1)!;
+					const start = {
+						x: Math.round(label.x + label.width / 2),
+						y: Math.round(label.y + label.height / 2),
+					};
+					const end = {
+						x: vertical ? start.x : Math.round(rect.x + 8),
+						y: vertical ? Math.round(Math.max(8, rect.y + 8)) : start.y,
+					};
+					return { start, end };
+				},
+				nav,
+				side,
+			);
+			await browser
+				.action("pointer", { id: "touch-swipe", parameters: { pointerType: "touch" } })
+				.move(swipe.start)
+				.down()
+				.move({ ...swipe.end, duration: 260 })
+				.up()
+				.perform();
+			await browser.waitUntil(
+				() =>
+					browser.executeObsidian(
+						(_, selector, vertical) => {
+							const list = document.querySelector<HTMLElement>(selector);
+							return list && (vertical ? list.scrollTop : list.scrollLeft) > 20;
+						},
+						nav,
+						side,
+					),
+				{ timeout: 2800, timeoutMsg: "Touch dragged a tab instead of scrolling the list" },
+			);
+			expect(
+				await browser.executeObsidian(async ({ app, obsidian }) => {
+					const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView)!;
+					return [view.getViewData(), await app.vault.read(view.file!)];
+				}),
+			).toEqual([source, source]);
+		});
+	});
+
+	it("reserves the action gutter on the logical end in RTL", async function () {
+		const file = "RTL tabs.md";
+		await seedAndOpenNote(file, deck("rtl", 5), { mode: "live", overwriteExisting: true });
+		await mount(file, "live", 5, 500);
+		const box = await browser.executeObsidian((_, selector) => {
+			const group = document.querySelector<HTMLElement>(selector)!;
+			group.dir = "rtl";
+			const first = group.querySelector<HTMLElement>(".mica-tab-chip")!;
+			first.querySelector<HTMLElement>(".mica-tab-btn")!.focus();
+			const menu = first
+				.querySelector<HTMLElement>('[data-mica-responsive-role="overflow"]')!
+				.getBoundingClientRect();
+			const title = first.querySelector<HTMLElement>(".mica-tab-title")!.getBoundingClientRect();
+			return { width: menu.width, left: title.left, right: menu.right };
+		}, root);
+		expect(box.width).toBeGreaterThan(0);
+		expect(box.right).toBeLessThanOrEqual(box.left);
 	});
 	it("scrolls only the overflowing strip until its end, then lets the note scroll", async function () {
 		const file = "TabWheel.md";

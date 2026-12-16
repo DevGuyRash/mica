@@ -394,7 +394,8 @@ body[data-mica-density="compact"],
 	margin: 0;
 	border-radius: var(--mica-ctrl-radius);
 	min-height: 30px;
-	padding: 5px 29px 5px 6px;
+	padding-block: 5px;
+	padding-inline: 6px var(--mica-tab-menu-room, 6px);
 }
 .mica-tab-nav[aria-orientation="vertical"] .mica-tab-btn::before {
 	content: attr(data-position);
@@ -405,7 +406,8 @@ body[data-mica-density="compact"],
 	color: var(--text-muted);
 }
 .mica-tab-nav[aria-orientation="vertical"] .mica-tab-btn.is-active::after {
-	inset: 4px auto 4px 0;
+	inset-block: 4px;
+	inset-inline: 0 auto;
 	width: 3px;
 	height: auto;
 	border-radius: 3px;
@@ -477,6 +479,7 @@ body[data-mica-density="compact"],
 	/* Consistent height: let the nav's align-items:stretch decide top/bottom padding. */
 	height: 100%;
 	padding: 4px 14px 6px;
+	padding-inline-end: var(--mica-tab-menu-room, 14px);
 	border-radius: var(--mica-radius) var(--mica-radius) 0 0;
 	cursor: var(--mica-drag-cursor, pointer);
 	font-size: var(--font-ui-small);
@@ -537,6 +540,7 @@ body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn,
 	height: auto;
 	border-radius: 999px;
 	padding: 3px 12px;
+	padding-inline-end: var(--mica-tab-menu-room, 12px);
 }
 body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn.is-active,
 .mica[data-mica-tabstyle="pill"] .mica-tab-btn.is-active {
@@ -549,20 +553,16 @@ body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn.is
 	padding-bottom: 3px;
 }
 
-/*
- * Delete-tab "×": positioned INSIDE the chip over the button's right padding
- * (so the nav's overflow-x never clips it, and it reads as part of the tab).
- * Editable tabs reserve that right padding; reading-mode tabs don't.
- */
-.mica-chip-copyable.mica-tab-chip > button.mica-tab-btn {
-	padding-inline-end: 28px;
+/* Reserve the logical end for tab actions, including in pill and index layouts. */
+.mica-chip-copyable.mica-tab-chip {
+	--mica-tab-menu-room: 28px;
 }
 
 .mica-chip-menu {
 	position: absolute;
 	z-index: 3;
 	pointer-events: auto;
-	right: 4px;
+	inset-inline-end: 4px;
 	top: 50%;
 	transform: translateY(-50%);
 	display: grid;
@@ -587,7 +587,7 @@ body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn.is
 
 .mica-tab-chip > .mica-responsive-actions {
 	position: absolute;
-	right: 4px;
+	inset-inline-end: 4px;
 	top: 50%;
 	transform: translateY(-50%);
 	z-index: 3;
@@ -2768,6 +2768,23 @@ body.mica-dnd-active
 .mica-draggable {
 	touch-action: none;
 }
+.mica-tab-chip.mica-draggable {
+	touch-action: auto;
+}
+.mica-tab-grip {
+	display: none;
+	touch-action: none;
+}
+@media (any-pointer: coarse) {
+	.mica-tab-grip {
+		display: inline-flex;
+		flex: 0 0 32px;
+		align-items: center;
+		justify-content: center;
+		color: var(--text-muted);
+		min-height: 40px;
+	}
+}
 .mica-group-fold {
 	border: none;
 	background: transparent;
@@ -4096,8 +4113,8 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	.mica-tab-picker .mica-tab-choice {
 		min-height: 40px;
 	}
-	.mica-chip-copyable.mica-tab-chip > button.mica-tab-btn {
-		padding-inline-end: 44px;
+	.mica-chip-copyable.mica-tab-chip {
+		--mica-tab-menu-room: 44px;
 	}
 	.mica-group-grip,
 	.mica-vrow-more {

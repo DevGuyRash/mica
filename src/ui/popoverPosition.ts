@@ -1,7 +1,7 @@
 /** Position a fixed Mica panel inside its own window, including split panes
  * and the smaller visual viewport above an on-screen keyboard. No observers
  * are kept on closed or unmounted panels. */
-export function pinPanel(panel: HTMLElement, anchor: HTMLElement, align: "start" | "end" = "start"): () => void {
+export function pinPanel(panel: HTMLElement, anchor: () => HTMLElement, align: "start" | "end" = "start"): () => void {
 	const owner = panel.win;
 	const viewport = owner.visualViewport;
 	const position = (): void => {
@@ -12,7 +12,7 @@ export function pinPanel(panel: HTMLElement, anchor: HTMLElement, align: "start"
 		const height = Math.max(0, (viewport?.height ?? owner.innerHeight) - 16);
 		panel.style.setProperty("--mica-panel-width", width + "px");
 		panel.style.setProperty("--mica-panel-height", height + "px");
-		const target = anchor.getBoundingClientRect();
+		const target = anchor().getBoundingClientRect();
 		const box = panel.getBoundingClientRect();
 		const x = align === "start" ? target.left : target.right - box.width;
 		const above = target.top - box.height - 4;

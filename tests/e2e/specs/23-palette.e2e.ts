@@ -106,6 +106,36 @@ async function toggleMode() {
 	await browser.waitUntil(async () => (await state()).dark !== wasDark);
 }
 
+// Interrupt just one real plugin write, leaving Settings and the entire UI
+// intact. In particular the second click must cross the persistence boundary.
+type TestPlugin = {
+	saveData(data: unknown): Promise<void>;
+	loadData(): Promise<{ theme: string; hiddenSectionActions: string[] } | null>;
+	settings: { theme: string; hiddenSectionActions: string[] };
+};
+type TestApp = { plugins: { getPlugin(id: string): TestPlugin } };
+async function rejectNextWrite() {
+	await browser.executeObsidian(({ app }) => {
+		const plugin = (app as unknown as TestApp).plugins.getPlugin("mica");
+		const original = plugin.saveData;
+		plugin.saveData = async () => {
+			plugin.saveData = original;
+			throw new Error("Test write failed");
+		};
+	});
+}
+async function preferences() {
+	return browser.executeObsidian(async ({ app }) => {
+		const plugin = (app as unknown as TestApp).plugins.getPlugin("mica");
+		const saved = await plugin.loadData();
+		return {
+			theme: plugin.settings.theme,
+			hidden: plugin.settings.hiddenSectionActions,
+			savedTheme: saved?.theme,
+			savedHidden: saved?.hiddenSectionActions,
+		};
+	});
+}
 describe("Mica appearance", function () {
 	it("previews each palette in native Settings and switches without rewriting the note or host", async function () {
 		const source = fixture();
@@ -213,6 +243,58 @@ describe("Mica appearance", function () {
 			await $(hidden).click();
 			await $(editor + ' button[aria-label="Show selected action"]').click();
 			await $(hidden).waitForExist({ reverse: true });
+		});
+	});
+
+	it("restores the selected palette after a rejected write and accepts the same choice again", async function () {
+		await rejectNextWrite();
+		await withGallery(async () => {
+			await card("graphite").click();
+			await browser.waitUntil(async () => (await card("default").getAttribute("aria-pressed")) === "true", {
+				timeout: 2000,
+				timeoutMsg: "A rejected theme still appears selected",
+			});
+			await card("graphite").click();
+		});
+		await browser.waitUntil(async () => (await preferences()).savedTheme === "graphite", {
+			timeout: 2500,
+			timeoutMsg: "Retrying the same choice must persist it",
+		});
+		expect((await preferences()).theme).toBe("graphite");
+		await withGallery(async () => {
+			await card("default").click();
+		});
+	});
+	it("restores an action after a rejected write and can retry the move", async function () {
+		const editor = ".mica-section-action-editor";
+		const current = editor + " .mica-ribbon-pane:last-child .mica-ribbon-item";
+		const hidden = editor + " .mica-ribbon-pane:first-child .mica-ribbon-item";
+		await rejectNextWrite();
+		await withGallery(async () => {
+			await browser.execute((q) => {
+				document.querySelector<HTMLElement>(q)!.scrollIntoView({ block: "center" });
+			}, current);
+			const name = await $(current).getText();
+			await $(current).doubleClick();
+			await $(hidden).waitForExist({
+				reverse: true,
+				timeout: 2000,
+				timeoutMsg: "A rejected move still appears saved",
+			});
+			expect(await $(current).getText()).toBe(name);
+			await $(current).doubleClick();
+			await $(hidden).waitForExist();
+			expect(await $(hidden).getText()).toBe(name);
+		});
+		await browser.waitUntil(async () => (await preferences()).savedHidden?.length === 1, {
+			timeout: 2500,
+			timeoutMsg: "Retried action move was not saved",
+		});
+		const after = await preferences();
+		expect(after.hidden).toEqual(after.savedHidden);
+		await withGallery(async () => {
+			await $(hidden).click();
+			await $(editor + ' button[aria-label="Show selected action"]').click();
 		});
 	});
 	it("moves dock controls and only repeats separators in the editor toolbar", async function () {

@@ -177,7 +177,7 @@ interface ActiveDrag {
 	spec: DragSpec;
 	sourceRoot: HTMLElement;
 	source: HTMLElement;
-	/** The dragged item's bounds at drag start — its "home". While the
+	/** The dragged item's bounds in the current layout — its "home". While the
 	 *  pointer stays inside, NO slot is offered: a wiggle must never commit
 	 *  the nearest real move just because the no-op gaps are excluded. */
 	home: DOMRect;
@@ -276,13 +276,22 @@ export function makeDraggable(
 	const resolved: DragSpec = typeof spec === "string" ? { kind: spec, fromPath: path } : spec;
 	handle.addClass("mica-draggable");
 	handle.addEventListener("pointerdown", (down: PointerEvent) => {
-		if (down.button !== 0 || down.ctrlKey || down.metaKey) return;
+		if (down.button !== 0 || down.ctrlKey || down.metaKey || (down.pointerType === "touch" && !down.isPrimary))
+			return;
+		// Native touch pan belongs to the whole label, except the explicit grip.
+		if (
+			resolved.kind === "tab" &&
+			down.pointerType === "touch" &&
+			!(down.targetNode?.instanceOf(Element) && down.targetNode.closest(".mica-tab-grip"))
+		)
+			return;
 		const item = itemEl ?? handle;
 		const startX = down.clientX;
 		const startY = down.clientY;
 		let started = false;
 
 		const move = (e: PointerEvent): void => {
+			if (e.pointerId !== down.pointerId) return;
 			if (!started) {
 				if (Math.hypot(e.clientX - startX, e.clientY - startY) < 5) return;
 				started = true;
@@ -293,12 +302,19 @@ export function makeDraggable(
 			if (active) dragMove(e);
 		};
 		const up = (e: PointerEvent): void => {
+			if (e.pointerId !== down.pointerId) return;
 			window.removeEventListener("pointermove", move, true);
 			window.removeEventListener("pointerup", up, true);
 			window.removeEventListener("pointercancel", up, true);
 			if (active) {
 				e.preventDefault();
 				e.stopPropagation();
+				// Pointer release can precede the browser's queued scroll event.
+				if (e.type === "pointerup" && active.spec.kind === "tab") {
+					active.pointerX = e.clientX;
+					active.pointerY = e.clientY;
+					refreshSlots(active);
+				}
 				finishDrag(e.type === "pointerup");
 			}
 			if (started) {
@@ -345,6 +361,15 @@ function beginDrag(e: PointerEvent, spec: DragSpec, item: HTMLElement, apply: (o
 	const combineTargets = collectCombineTargets(root, item, spec);
 	const springScope = root.closest(".cm-editor, .markdown-preview-view") ?? root;
 	const springChips = collectSpringChips(springScope);
+	const onRailScroll = (event: Event): void => {
+		const d = active;
+		const target = event.target as Node | null;
+		if (!d || !target?.instanceOf(HTMLElement) || target.dataset.micaContainer !== "tab") return;
+		clearCombineIntent(d);
+		refreshTargets(d);
+		springLoad(d);
+	};
+	springScope.addEventListener("scroll", onRailScroll, true);
 	refreshCombineTargets(combineTargets);
 	active = {
 		spec,
@@ -375,6 +400,7 @@ function beginDrag(e: PointerEvent, spec: DragSpec, item: HTMLElement, apply: (o
 		scrollRaf: null,
 		cleanup: () => {
 			window.removeEventListener("keydown", onKey, true);
+			springScope.removeEventListener("scroll", onRailScroll, true);
 			ghost.remove();
 			indicator.remove();
 			item.removeClass("mica-combine-arming", "mica-combine-ready");
@@ -704,13 +730,8 @@ function computeSlots(cached: SlotContainer[], spec: DragSpec, sourceRoot: HTMLE
 	return slots.filter((s) => !isNoop(s));
 }
 
-function dragMove(e: PointerEvent): void {
-	const d = active;
-	if (!d) return;
-	d.pointerX = e.clientX;
-	d.pointerY = e.clientY;
-	d.ghost.style.transform = `translate(${e.clientX - d.offsetX}px, ${e.clientY - d.offsetY}px)`;
-
+function nearestSlot(d: ActiveDrag): Slot | null {
+	const { pointerX: x, pointerY: y } = d;
 	// You drop where you point: only slots of containers the pointer is inside
 	// (12px of forgiveness), and when containers nest, the DEEPEST one wins.
 	// One pass: a deeper hit resets the running best (this fires per
@@ -726,29 +747,20 @@ function dragMove(e: PointerEvent): void {
 	let deepestUnder = -1;
 	for (const c of d.containers) {
 		if (c.depth <= deepestUnder) continue;
-		if (
-			c.right > c.left &&
-			c.bottom > c.top &&
-			e.clientX >= c.left &&
-			e.clientX <= c.right &&
-			e.clientY >= c.top &&
-			e.clientY <= c.bottom
-		)
+		if (c.right > c.left && c.bottom > c.top && x >= c.left && x <= c.right && y >= c.top && y <= c.bottom)
 			deepestUnder = c.depth;
 	}
-	// Home zone: inside the item's own starting bounds the drag is inert —
+	// Home zone: inside the item's own bounds the drag is inert —
 	// leaving the item is what expresses intent to move it.
 	const home = d.home;
-	const inHome =
-		e.clientX >= home.left && e.clientX <= home.right && e.clientY >= home.top && e.clientY <= home.bottom;
+	const inHome = x >= home.left && x <= home.right && y >= home.top && y <= home.bottom;
 	let best: Slot | null = null;
 	let bestDist = Number.POSITIVE_INFINITY;
 	let bestDepth = -1;
 	if (!inHome)
 		for (const s of d.slots) {
 			const c = s.container;
-			if (e.clientX < c.left - M || e.clientX > c.right + M || e.clientY < c.top - M || e.clientY > c.bottom + M)
-				continue;
+			if (x < c.left - M || x > c.right + M || y < c.top - M || y > c.bottom + M) continue;
 			if (c.depth < deepestUnder) continue;
 			if (c.depth < bestDepth) continue;
 			if (c.depth > bestDepth) {
@@ -756,18 +768,45 @@ function dragMove(e: PointerEvent): void {
 				best = null;
 				bestDist = Number.POSITIVE_INFINITY;
 			}
-			const dist = Math.hypot(e.clientX - s.cx, e.clientY - s.cy);
+			const dist = Math.hypot(x - s.cx, y - s.cy);
 			if (dist < bestDist) {
 				best = s;
 				bestDist = dist;
 			}
 		}
+
+	return best;
+}
+
+/** Reuse the captured membership, never a gap's pre-scroll coordinates.
+ * A pointer held still over moving tabs will not emit another pointermove. */
+function refreshSlots(d: ActiveDrag): void {
+	d.home = d.source.getBoundingClientRect();
+	d.slots = computeSlots(d.containers, d.spec, d.sourceRoot);
+	d.current = nearestSlot(d);
+}
+
+function refreshTargets(d: ActiveDrag): void {
+	refreshSlots(d);
+	d.springTargets = springTargets(d.springChips);
+	refreshCombineTargets(d.combineTargets);
+	paintDropIndicator(d);
+}
+
+function dragMove(e: PointerEvent): void {
+	const d = active;
+	if (!d) return;
+	d.pointerX = e.clientX;
+	d.pointerY = e.clientY;
+	d.ghost.style.transform = `translate(${e.clientX - d.offsetX}px, ${e.clientY - d.offsetY}px)`;
+
+	const best = nearestSlot(d);
 	d.current = best;
 
 	// Tab switching and auto-scroll can move every target. Both cancel an
 	// in-flight dwell; a stationary pointer must observe one stable target for
 	// the complete interval before combine becomes ready.
-	springLoad(e);
+	springLoad(d);
 	const scrolling = autoScroll(e);
 	updateCombineIntent(d, e.clientX, e.clientY, scrolling || d.springTarget !== null);
 	paintDropIndicator(d);
@@ -898,13 +937,11 @@ function paintDropIndicator(d: ActiveDrag): void {
 }
 
 /** Hovering an inactive tab chip for the named delay activates it mid-drag. */
-function springLoad(e: PointerEvent): void {
-	const d = active;
-	if (!d) return;
+function springLoad(d: ActiveDrag): void {
 	// Tab membership and buttons are captured at gesture start; pointer frames
 	// only perform a bucket lookup against geometry refreshed after layout can
 	// move. This also keeps overlapped narrow/touch chips reachable.
-	const target = springTargetAt(d, e.clientX, e.clientY);
+	const target = springTargetAt(d, d.pointerX, d.pointerY);
 	if (target === d.springTarget) return;
 	clearCombineIntent(d);
 	if (d.springTimer !== null) window.clearTimeout(d.springTimer);
@@ -920,10 +957,8 @@ function springLoad(e: PointerEvent): void {
 		clearCombineIntent(active);
 		target.button.click();
 		// The panel switch re-lays-out the block — recompute geometry.
-		active.slots = computeSlots(active.containers, active.spec, active.sourceRoot);
-		active.springTargets = springTargets(active.springChips);
 		active.springTarget = null;
-		refreshCombineTargets(active.combineTargets);
+		refreshTargets(active);
 	}, SPRING_LOAD_DELAY_MS);
 }
 
@@ -952,9 +987,7 @@ function autoScroll(e: PointerEvent): boolean {
 				d.scrollRaf = null;
 				return;
 			}
-			d.slots = computeSlots(d.containers, d.spec, d.sourceRoot);
-			d.springTargets = springTargets(d.springChips);
-			refreshCombineTargets(d.combineTargets);
+			refreshTargets(d);
 			d.scrollRaf = window.requestAnimationFrame(step);
 		};
 		d.scrollRaf = window.requestAnimationFrame(step);

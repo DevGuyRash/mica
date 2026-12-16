@@ -14,7 +14,8 @@ interface ActionLayout<T extends string> {
 	bulk?: readonly [string, string];
 	move?: readonly [string, string];
 	repeat?: T;
-	save: (layout: T[]) => Promise<void>;
+	/** Resolves in submission order. False means the previous layout is still authoritative. */
+	save: (layout: T[]) => Promise<boolean>;
 }
 
 /** One keyboard-accessible mover for the three Settings lists. Only membership
@@ -24,6 +25,8 @@ export function actionComposer<T extends string>(container: HTMLElement, config:
 	const root = container.createDiv({ cls: "mica-ribbon-editor " + config.className });
 	const catalog = new Map(config.options.map((item) => [item.id, item]));
 	let layout = [...config.current];
+	let saved = [...layout];
+	let latest: T[] | undefined;
 	let available: T[] = [];
 	let selected: HTMLButtonElement | null = null;
 	let from = -1;
@@ -151,7 +154,19 @@ export function actionComposer<T extends string>(container: HTMLElement, config:
 			row.focus({ preventScroll: true });
 			row.scrollIntoView({ block: "nearest" });
 		}
-		void config.save([...layout]);
+		const next = (latest = [...layout]);
+		void config.save(next).then((ok) => {
+			if (ok) saved = next;
+			else if (latest === next) {
+				const restoreFocus = root.contains(root.ownerDocument.activeElement);
+				layout = [...saved];
+				paint();
+				if (restoreFocus)
+					(right.list.querySelector("button") ?? left.list.querySelector("button"))?.focus({
+						preventScroll: true,
+					});
+			}
+		});
 	}
 	paint();
 }

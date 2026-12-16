@@ -269,11 +269,17 @@ export const SETTING_LIFECYCLES = {
 /** Ordinary preferences apply their lifecycle before saving. Storage requests
  * receive an explicit draft; the controller preflights and persists the pending folder. */
 export async function commitSetting(plugin: MicaPlugin, key: keyof MicaSettings, value?: string): Promise<void> {
+	if (SETTING_LIFECYCLES[key] === "storage-relocation") {
+		if (value === undefined) throw new Error("Mica: storage relocation requires an explicit destination");
+		await plugin.changeStorageFolder(value);
+		return;
+	}
+	applyPreference(plugin, key);
+	await plugin.saveSettings();
+}
+
+function applyPreference(plugin: MicaPlugin, key: keyof MicaSettings): void {
 	switch (SETTING_LIFECYCLES[key]) {
-		case "storage-relocation":
-			if (value === undefined) throw new Error("Mica: storage relocation requires an explicit destination");
-			await plugin.changeStorageFolder(value);
-			return;
 		case "immediate-runtime":
 			plugin.applyStyleVars();
 			break;
@@ -293,7 +299,6 @@ export async function commitSetting(plugin: MicaPlugin, key: keyof MicaSettings,
 		case "next-startup":
 			break;
 	}
-	await plugin.saveSettings();
 }
 
 interface MicaSettingDefinition {
@@ -324,6 +329,38 @@ export class MicaSettingTab extends PluginSettingTab {
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return this.settingGroups();
+	}
+
+	// The gallery and the three action lists stay interactive while Settings
+	// saves. Serialize their whole-layout writes so a late rejection can't
+	// roll back a newer selection, even when the user changes tabs.
+	private choiceWrites: Promise<boolean> = Promise.resolve(true);
+
+	private saveChoice<K extends "theme" | "toolbarLayout" | "dockActionLayout" | "hiddenSectionActions">(
+		key: K,
+		value: MicaSettings[K],
+	): Promise<boolean> {
+		const plugin = this.micaPlugin;
+		this.choiceWrites = this.choiceWrites.then(async () => {
+			const settings = plugin.settings;
+			const before = settings[key];
+			settings[key] = value;
+			try {
+				await commitSetting(plugin, key);
+				return true;
+			} catch (error) {
+				if (settings[key] === value) {
+					settings[key] = before;
+					applyPreference(plugin, key);
+				}
+				const detail = error instanceof Error ? error.message : String(error);
+				new Notice(
+					`Mica: could not save the ${key === "theme" ? "theme" : "action layout"}. Try again. ${detail}`,
+				);
+				return false;
+			}
+		});
+		return this.choiceWrites;
 	}
 
 	private refreshSettings(): void {
@@ -586,6 +623,11 @@ export class MicaSettingTab extends PluginSettingTab {
 					cls: "mica-theme-gallery",
 					attr: { role: "group", "aria-label": "Mica themes" },
 				});
+				const markSelected = (button: HTMLButtonElement) => {
+					gallery.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+					button.setAttribute("aria-pressed", "true");
+				};
+				const choices = new Map<string, HTMLButtonElement>();
 				for (const { id, name } of MICA_THEMES) {
 					const card = gallery.createEl("button", {
 						cls: "clickable-icon mica-theme-card mica-theme-" + id,
@@ -601,27 +643,24 @@ export class MicaSettingTab extends PluginSettingTab {
 					body.createSpan();
 					const caption = card.createSpan({ cls: "mica-theme-card-name", text: name });
 					setIcon(caption.createSpan({ cls: "mica-theme-check", attr: { "aria-hidden": "true" } }), "check");
+					choices.set(id, card);
 					card.addEventListener("click", () => {
-						if (s.theme === id) return;
-						s.theme = id;
-						// Keep the focused card in the DOM while the preference is saved.
-						gallery.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
-						card.setAttribute("aria-pressed", "true");
-						void commit("theme").catch((error: unknown) => {
-							const detail = error instanceof Error ? error.message : String(error);
-							console.error("Mica: could not update theme", error);
-							new Notice(`Mica: could not save the theme — ${detail}`);
-						});
-						if (!s.accentColor && accentPicker) {
-							// ColorComponent.setValue also calls onChange in some host versions.
-							// Showing a preset must not silently create a custom accent.
-							showingPreset = true;
-							try {
-								accentPicker.setValue(this.resolvedAccent());
-							} finally {
-								showingPreset = false;
+						if (card.getAttribute("aria-pressed") === "true") return;
+						markSelected(card);
+						void this.saveChoice("theme", id).then((saved) => {
+							if (!gallery.isConnected || card.getAttribute("aria-pressed") !== "true") return;
+							if (!saved) markSelected(choices.get(s.theme) ?? choices.get("default")!);
+							if (!s.accentColor && accentPicker) {
+								// ColorComponent.setValue also calls onChange in some host versions.
+								// Showing a preset must not silently create a custom accent.
+								showingPreset = true;
+								try {
+									accentPicker.setValue(this.resolvedAccent());
+								} finally {
+									showingPreset = false;
+								}
 							}
-						}
+						});
 					});
 				}
 			},
@@ -1207,8 +1246,10 @@ export class MicaSettingTab extends PluginSettingTab {
 			reset: "Reset section actions",
 			save: (shown) => {
 				const active = new Set(shown);
-				s.hiddenSectionActions = ids.filter((id) => !active.has(id));
-				return commitSetting(this.micaPlugin, "hiddenSectionActions");
+				return this.saveChoice(
+					"hiddenSectionActions",
+					ids.filter((id) => !active.has(id)),
+				);
 			},
 		});
 	}
@@ -1226,10 +1267,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			remove: "Remove selected control",
 			reset: "Reset dock controls",
 			move: ["Move selected control up", "Move selected control down"],
-			save: (layout) => {
-				s.dockActionLayout = layout;
-				return commitSetting(this.micaPlugin, "dockActionLayout");
-			},
+			save: (layout) => this.saveChoice("dockActionLayout", layout),
 		});
 	}
 
@@ -1266,10 +1304,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			reset: "Reset to the default layout",
 			move: ["Move up", "Move down"],
 			repeat: "|",
-			save: (layout) => {
-				s.toolbarLayout = layout;
-				return commitSetting(this.micaPlugin, "toolbarLayout");
-			},
+			save: (layout) => this.saveChoice("toolbarLayout", layout),
 		});
 	}
 
