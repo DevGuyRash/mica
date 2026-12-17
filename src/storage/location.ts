@@ -87,10 +87,11 @@ function destinationAvailable(vault: Vault, target: string): void {
 	}
 }
 
-async function requireSnapshot(vault: Vault, expected: StoreLocationSnapshot): Promise<void> {
+async function requireSnapshot(vault: Vault, expected: StoreLocationSnapshot): Promise<StoreLocationSnapshot> {
 	const current = await readStoreLocation(vault);
 	if (current.file !== expected.file || current.text !== expected.text)
 		throw new Error("Mica: storage location changed; restart before continuing");
+	return current;
 }
 
 async function finishMove(
@@ -219,36 +220,53 @@ export async function initializeStorageLocation(plugin: MicaPlugin, guard: () =>
 
 /** Typing is a draft. Only explicit Apply records a request; workers keep the active route. */
 export async function requestStorageFolder(plugin: MicaPlugin, draft: string): Promise<void> {
+	const lifetime = plugin.settingsLifetime;
 	try {
+		if (!lifetime) throw new Error("Mica: settings are no longer active");
 		const vault = plugin.app.vault;
 		const target = validateStoreFolder(draft.trim() || storageLayout().root);
 		const snapshot = await readStoreLocation(vault);
 		if (snapshot.location?.previousFolder || snapshot.location?.initializing)
 			throw new Error("Mica: finish pending storage startup before choosing another folder");
-		const current = storeRoot(vault).paths.root;
+		const root = storeRoot(vault);
+		const current = root.paths.root;
 		if ((snapshot.location?.folder ?? storageLayout().root) !== current)
 			throw new Error("Mica: storage location changed; restart first");
 		if (target !== current) {
 			nonOverlapping(current, target);
 			destinationAvailable(vault, target);
-			await validateStoreRoot(storeRoot(vault));
+			await validateStoreRoot(root);
 			await requireSnapshot(vault, snapshot);
 		}
-		const previous = plugin.settings.pendingStorageFolder;
-		plugin.settings.pendingStorageFolder = target === current ? null : target;
-		try {
-			await plugin.saveSettings();
-		} catch (error) {
-			plugin.settings.pendingStorageFolder = previous;
-			throw error;
-		}
+		lifetime.throwIfAborted();
+		await plugin.saveSettings(
+			(settings) => {
+				settings.pendingStorageFolder = target === current ? null : target;
+			},
+			async () => {
+				const checked = await requireSnapshot(vault, snapshot);
+				return () => {
+					lifetime.throwIfAborted();
+					if (
+						vault.getAbstractFileByPath(root.paths.location) !== checked.file ||
+						(checked.file &&
+							(checked.file.stat.mtime !== checked.mtime || checked.file.stat.size !== checked.size))
+					)
+						throw new Error("Mica: storage location changed; restart before continuing");
+					assertStoreRootCurrent(root);
+					if (target !== current) destinationAvailable(vault, target);
+				};
+			},
+		);
+		if (lifetime.aborted) return;
 		new Notice(
 			target === current
 				? "Mica: the current storage folder is unchanged."
 				: "Mica: folder change saved. Stop Mica CLI/watch processes, then restart Obsidian to move the history store.",
 		);
 	} catch (error) {
-		new Notice(error instanceof Error ? error.message : "Mica: storage folder change failed");
+		if (lifetime && !lifetime.aborted)
+			new Notice(error instanceof Error ? error.message : "Mica: storage folder change failed");
 		throw error;
 	}
 }

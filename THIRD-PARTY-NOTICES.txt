@@ -421,7 +421,7 @@ DEALINGS IN THE SOFTWARE.
 
 
 - once_cell 1.21.4 (MIT)
-- pin-project-lite 0.2.17 (MIT)
+- pin-project-lite 0.2.19 (MIT)
 - serde 1.0.228 (MIT)
 - serde_core 1.0.228 (MIT)
 

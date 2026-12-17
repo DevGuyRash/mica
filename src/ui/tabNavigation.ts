@@ -1,4 +1,5 @@
 import { SuggestModal, setIcon, type App, type Component } from "obsidian";
+import { refreshTabDrag } from "./dnd";
 import { observeWidth } from "./responsiveActionStrip";
 
 type Choice = number | "next" | "previous";
@@ -214,7 +215,10 @@ export function mountTabNavigation(
 	}
 	let picker: TabPicker | null = null;
 	let disposed = false;
-	const stop = observeWidth(nav, () => revealTabButton(nav, buttons[active()]));
+	const stop = observeWidth(nav, () => {
+		// Auto-revealing the selected tab mid-drag would undo a deliberate pan.
+		if (!refreshTabDrag(nav)) revealTabButton(nav, buttons[active()]);
+	});
 	owner.register(() => {
 		disposed = true;
 		stop();

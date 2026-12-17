@@ -1113,6 +1113,27 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 	top: var(--mica-long-dock-offset);
 }
 
+/* Keep traveling controls below Obsidian's mobile chrome. Phones still
+   render a header when the saved desktop preference is off. Reserve its
+   space even while hidden: native navigation can reappear mid-tap. */
+.is-mobile .mica-live-long-dock-portal {
+	--mica-long-dock-host-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+	--mica-long-dock-host-header: var(--view-header-height, var(--header-height, 0px));
+	--mica-long-dock-host-clearance: var(--mica-long-dock-host-top);
+}
+
+.is-mobile .mica-live-long-dock-portal > .mica-long-dock {
+	top: calc(var(--mica-long-dock-offset) + var(--mica-long-dock-host-clearance));
+}
+
+.is-mobile:is(.show-view-header, .is-phone) .mica-live-long-dock-portal {
+	--mica-long-dock-host-clearance: calc(var(--mica-long-dock-host-top) + var(--mica-long-dock-host-header));
+}
+
+.is-mobile.is-phone .mica-live-long-dock-portal {
+	--mica-long-dock-host-top: var(--view-header-top-offset, var(--safe-area-inset-top, env(safe-area-inset-top, 0px)));
+}
+
 .mica-long-travel {
 	display: flex;
 	align-items: center;
@@ -2630,6 +2651,7 @@ button.mica-region-x:hover {
 	opacity: 0.35;
 }
 .mica-drop-indicator {
+	box-sizing: border-box;
 	position: fixed;
 	top: 0;
 	left: 0;
@@ -2657,7 +2679,6 @@ button.mica-region-x:hover {
 	transition: outline-color var(--mica-combine-transition-duration) var(--mica-combine-transition-easing);
 }
 .mica-drop-indicator.is-combine-ready {
-	box-sizing: border-box;
 	background: var(--mica-combine-fill);
 	border: var(--mica-combine-ring-width) var(--mica-combine-ring-style) var(--mica-combine-color);
 	border-radius: var(--mica-combine-radius);
@@ -2765,7 +2786,9 @@ body.mica-dnd-active
 	pointer-events: none;
 	visibility: hidden;
 }
-.mica-draggable {
+/* Obsidian's mobile host sets touch-action on clickable buttons.
+   The explicit grip must own the gesture, not the whole scrollable tab. */
+.mica .mica-draggable:not(.mica-tab-chip) {
 	touch-action: none;
 }
 .mica-tab-chip.mica-draggable {
@@ -3940,16 +3963,60 @@ body[data-mica-grip="left"] .mica-grid-tools {
 .mica-navpop .mica-panel-head {
 	margin-bottom: 6px;
 }
+.mica-nav-tools {
+	display: flex;
+	flex: 0 0 auto;
+	flex-wrap: wrap;
+	gap: 4px;
+	margin-bottom: 6px;
+}
 .mica-nav-list {
 	overflow-y: auto;
 	min-height: 0;
 	overscroll-behavior: contain;
+}
+.mica-nav-children[hidden] {
+	display: none;
+}
+.mica-nav-entry {
+	--mica-nav-disclosure-size: 28px;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.mica-nav-entry:not(.has-disclosure)::before {
+	content: "";
+	flex: 0 0 var(--mica-nav-disclosure-size);
+}
+.mica-nav-disclosure.clickable-icon {
+	flex: 0 0 var(--mica-nav-disclosure-size);
+	min-width: var(--mica-nav-disclosure-size);
+	min-height: var(--mica-nav-disclosure-size);
+	padding: 0;
+}
+.mica-nav-disclosure svg.svg-icon {
+	width: 14px;
+	height: 14px;
+}
+.mica-nav-disclosure[aria-expanded="false"] svg.svg-icon {
+	transform: rotate(-90deg);
+}
+.mica-nav-disclosure[aria-expanded="false"]:dir(rtl) svg.svg-icon {
+	transform: rotate(90deg);
+}
+.mica-nav-disclosure:focus-visible,
+.mica-nav-tools > button:focus-visible,
+.mica-nav-row:focus-visible {
+	outline: 2px solid var(--mica-accent);
+	outline-offset: -2px;
 }
 .mica-nav-row.is-current {
 	background: color-mix(in srgb, var(--mica-accent) 18%, transparent);
 	color: var(--text-normal);
 }
 .mica-nav-row {
+	flex: 1;
+	min-width: 0;
 	min-height: 30px;
 	display: flex;
 	align-items: center;
@@ -4016,6 +4083,34 @@ body[data-mica-grip="left"] .mica-grid-tools {
 		opacity: 1;
 		pointer-events: auto;
 	}
+	/* Narrow open tab groups put controls below the rail. Keep that control
+	 * row below the summary after folding, without reducing touch targets. */
+	.mica-tabs.is-folded {
+		container: mica-folded-tabs / inline-size;
+	}
+	@container mica-folded-tabs (max-width: 20rem) {
+		.mica-tabs.is-folded > .mica-fold-bar {
+			display: grid;
+			grid-template-columns: auto minmax(0, 1fr) auto;
+			grid-template-rows: minmax(40px, auto) auto;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-fold-text {
+			grid-area: 1 / 2 / 2 / -1;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-footer-spacer {
+			display: none;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-fold-grip {
+			grid-area: 2 / 2;
+			justify-self: end;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-responsive-actions {
+			grid-area: 2 / 3;
+		}
+		body[data-mica-grip="left"] .mica-tabs.is-folded > .mica-fold-bar > .mica-fold-grip {
+			grid-column: 1;
+		}
+	}
 	/* Touch has no hover state from which to reveal the only drag target. */
 	.mica-fold-bar .mica-fold-grip {
 		opacity: 1;
@@ -4066,6 +4161,11 @@ body[data-mica-grip="left"] .mica-grid-tools {
 		min-height: 40px;
 		min-width: 40px;
 	}
+	/* Keep the whole-block fold target usable when the collapsed summary and
+	 * actions compete for width; the surrounding label is the flexible part. */
+	.mica-collapse-anchor {
+		flex: none;
+	}
 	.mica-tab-index.clickable-icon:not([hidden]),
 	.mica-tab-switcher.clickable-icon,
 	.mica-tab-nav[aria-orientation="vertical"] > .mica-tab-chip > button.mica-tab-btn {
@@ -4073,10 +4173,14 @@ body[data-mica-grip="left"] .mica-grid-tools {
 		min-width: 40px;
 	}
 	.mica-nav-row,
+	.mica-nav-tools > button,
 	.mica-appearance-row .mica-pop-seg,
 	.mica-appearance-row input[type="range"],
 	.mica-appearance-row input[type="color"] {
 		min-height: 40px;
+	}
+	.mica-nav-entry {
+		--mica-nav-disclosure-size: 40px;
 	}
 	.mica-region-grip,
 	.mica-minitool,
@@ -4811,7 +4915,7 @@ body[data-mica-dock-surface="custom"] {
 	height: 18px;
 	padding-inline: 3px;
 	border-radius: 999px;
-	background: var(--mica-accent);
+	background: var(--interactive-accent);
 	color: var(--text-on-accent);
 	font: 600 10px/1 var(--font-interface);
 	pointer-events: none;

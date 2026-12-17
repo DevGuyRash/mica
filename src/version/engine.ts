@@ -121,17 +121,22 @@ export class VersionEngine {
 		if (this.disposed || !isLiveNote(file)) return;
 		const hasHistory = Boolean(this.plugin.app.vault.getAbstractFileByPath(this.root.paths.marker));
 		if (!this.plugin.settings.autoSnapshotEnabled && !this.plugin.settings.autoAddIds && !hasHistory) return;
-		let bounce = this.debouncers.get(file.path);
+		const path = file.path;
+		let bounce = this.debouncers.get(path);
 		if (!bounce) {
 			bounce = debounce(
 				(f: TFile) => {
+					// A cancelled callback must not consume a replacement's slot. Once
+					// admitted, the file queue owns the work, not this one-shot timer.
+					if (this.debouncers.get(path) !== bounce) return;
+					this.debouncers.delete(path);
 					const work = this.plugin.settings.autoSnapshotEnabled ? this.snapshot(f) : this.maintainNote(f);
 					void work.catch((error) => console.error("Mica: background maintenance failed", f.path, error));
 				},
 				this.plugin.settings.snapshotDebounceMs,
 				true,
 			);
-			this.debouncers.set(file.path, bounce);
+			this.debouncers.set(path, bounce);
 		}
 		bounce(file);
 	}
@@ -485,13 +490,19 @@ export class VersionEngine {
 						if (!id || !block.closed) continue;
 						if (onlyBlockId && id !== onlyBlockId) continue;
 						const content = scannedSource.slice(block.content_start, block.content_end);
-						const hash = hashContent(content);
 						const blockState = state[id];
 						const head = blockState?.rawHead ?? blockState?.head ?? null;
-						const alias = head ? existingStore?.aliases[head] : undefined;
-						if (head && resolveObjectHash(head, alias === undefined ? {} : { [head]: alias }) === hash)
-							continue;
-						if (!force && !(await this.contentChanged(file, content, head))) continue;
+						// Blank scaffolds are skipped only before the first automatic save.
+						// Clearing a block with history is a real edit; forced saves still
+						// honor the exact-object check even when signatures would match.
+						if (!head && !force && !hasContent(content)) continue;
+						const hash = hashContent(content);
+						if (head) {
+							const alias = existingStore?.aliases[head];
+							if (resolveObjectHash(head, alias === undefined ? {} : { [head]: alias }) === hash)
+								continue;
+							if (!force && !(await this.contentChanged(file, content, head))) continue;
+						}
 						if (!sidecarReady) {
 							const prepared = await ensureNoteStore(this.root, file, doc);
 							if (prepared.source !== doc) {
@@ -613,9 +624,8 @@ export class VersionEngine {
 		}
 	}
 
-	private async contentChanged(file: TFile, content: string, head: string | null): Promise<boolean> {
+	private async contentChanged(file: TFile, content: string, head: string): Promise<boolean> {
 		const signature = contentSignature(content);
-		if (!head) return hasContent(content);
 		const headContent = await requireObject(await this.requireStore(file), head);
 		return contentSignature(headContent) !== signature;
 	}

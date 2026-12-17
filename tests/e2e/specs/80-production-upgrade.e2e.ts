@@ -1,6 +1,6 @@
 import { browser, expect } from "@wdio/globals";
 import { Key } from "webdriverio";
-import { clickLatestMenuItem, seedAndOpenNote } from "../helpers";
+import { clickLatestMenuItem, closeMicaVersionHistory, seedAndOpenNote } from "../helpers";
 
 async function seedAndOpen(path: string, content: string): Promise<void> {
 	await seedAndOpenNote(path, content, { overwriteExisting: true });
@@ -59,7 +59,8 @@ async function editorActionDisabled(label: string): Promise<boolean> {
 		const item = Array.from(menu?.querySelectorAll<HTMLElement>(".menu-item") ?? []).find(
 			(row) => row.querySelector(".menu-item-title")?.textContent?.trim() === expected,
 		);
-		return item?.hasClass("is-disabled") ?? false;
+		if (!item) throw new Error(`Missing editor action in overflow: ${expected}`);
+		return item.hasClass("is-disabled");
 	}, label);
 }
 
@@ -685,14 +686,25 @@ describe("production editor, actions, and focused-history upgrade", function () 
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian(() => {
-					const host = document.querySelector<HTMLElement>(".mica-lightbox .mica-mdeditor");
+					const host = document.querySelector<HTMLElement>(
+						'.mica-lightbox .mica-mdeditor[data-test-identity="same-editor"]',
+					);
+					const editor = host?.closest(".mica-lightbox");
+					// Source styling can update before the action strip paints its new state.
+					const syntax = editor?.querySelector<HTMLButtonElement>(
+						'.mica-lightbox-toolbar [data-mica-action="syntax"]',
+					);
 					return (
-						document.querySelector(".mica-codeedit-status")?.textContent?.trim() === "markdown" &&
+						editor?.querySelector(".mica-codeedit-status")?.textContent?.trim() === "markdown" &&
 						Boolean(host?.shadowRoot?.querySelector(".mica-mstrong")) &&
-						Boolean(document.querySelector('.mica-lightbox .mica-toolbar [aria-label="Code probe"]'))
+						Boolean(editor?.querySelector('.mica-toolbar [aria-label="Code probe"]')) &&
+						syntax?.disabled === false
 					);
 				}),
-			{ timeout: 8000, timeoutMsg: "the Markdown code mode or live toolbar scope did not update" },
+			{
+				timeout: 8000,
+				timeoutMsg: "Markdown styling, its enabled action or the live toolbar scope did not update",
+			},
 		);
 		const markdownSyntaxDisabled = await editorActionDisabled("Style Markdown source");
 		expect(markdownSyntaxDisabled).toBe(false);
@@ -1453,7 +1465,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 			button.click();
 			return position;
 		});
-		if (process.env.MICA_E2E_PROFILE === "mobile") {
+		if (process.env.MICA_E2E_PROFILE === "mobile-replay") {
 			// Mobile scrollbars can shift the whole CodeMirror block. Prove the
 			// outcome that matters: the previous touch point still hits the same
 			// 40px control, so a repeated toggle requires no pointer travel.
@@ -1488,7 +1500,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 			const original = Element.prototype.querySelectorAll;
 			holder.__micaOriginalElementQuery = original;
 			holder.__micaRegionQueryCount = 0;
-			Element.prototype.querySelectorAll = function (selectors: string) {
+			Element.prototype.querySelectorAll = function (this: Element, selectors: string) {
 				if (selectors === ".mica-region") holder.__micaRegionQueryCount! += 1;
 				return original.call(this, selectors);
 			} as typeof Element.prototype.querySelectorAll;
@@ -1738,8 +1750,8 @@ describe("production editor, actions, and focused-history upgrade", function () 
 			plugin.settings.showVersionExactTimestamps = old;
 			plugin.applyStyleVars();
 			await plugin.saveSettings();
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
 		}, previousExact);
+		await closeMicaVersionHistory();
 	});
 
 	it("defaults comparisons to real lineage and opens a searchable version picker", async function () {
@@ -1760,7 +1772,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 				const parentIndex = versions.findIndex((version) => version.hash === head.parent);
 				if (parentIndex < 0) throw new Error("head parent is absent from the folded history");
 				await window.mica.versionsLabel(path, blockId, head.parent, "Baseline");
-				return { parentNumber: parentIndex + 1, headNumber: versions.length };
+				return { parentNumber: parentIndex + 1, headNumber: versions.length, rootId: versions[0].versionId };
 			},
 			note,
 			id,
@@ -1775,47 +1787,47 @@ describe("production editor, actions, and focused-history upgrade", function () 
 				),
 			{ timeout: 8000, timeoutMsg: "the parent label was not visible through the version API" },
 		);
+		expect(await browser.executeObsidian(() => document.querySelectorAll(".mica-versions-modal").length)).toBe(0);
 		await browser.executeObsidianCommand("mica:diff-versions");
 		await browser.waitUntil(
-			() => browser.executeObsidian(() => Boolean(document.querySelector(".mica-versions-modal"))),
+			() => browser.executeObsidian(() => document.querySelectorAll(".mica-versions-modal").length === 1),
 			{ timeout: 8000, timeoutMsg: "version history did not open" },
 		);
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian(
 					(_, parentNumber) =>
-						(document.querySelector<HTMLButtonElement>(".mica-base-pick")?.textContent ?? "").includes(
-							`v${parentNumber} · auto: parent`,
-						),
+						(
+							document.querySelector<HTMLButtonElement>(".mica-versions-modal .mica-base-pick")
+								?.textContent ?? ""
+						).includes(`v${parentNumber} · auto: parent`),
 					expected.parentNumber,
 				),
 			{ timeout: 8000, timeoutMsg: "Auto did not resolve to the selected head's actual parent" },
 		);
 		const initialRoles = await browser.executeObsidian(() => ({
-			selected: Array.from(document.querySelectorAll<HTMLElement>(".mica-vrow-rolebadge.is-selected")).map(
-				(badge) => badge.closest(".mica-vrow")?.querySelector(".mica-vrow-n")?.textContent ?? "",
-			),
-			base: Array.from(document.querySelectorAll<HTMLElement>(".mica-vrow-rolebadge.is-base")).map(
-				(badge) => badge.closest(".mica-vrow")?.querySelector(".mica-vrow-n")?.textContent ?? "",
-			),
+			selected: Array.from(
+				document.querySelectorAll<HTMLElement>(".mica-versions-modal .mica-vrow-rolebadge.is-selected"),
+			).map((badge) => badge.closest(".mica-vrow")?.querySelector(".mica-vrow-n")?.textContent ?? ""),
+			base: Array.from(
+				document.querySelectorAll<HTMLElement>(".mica-versions-modal .mica-vrow-rolebadge.is-base"),
+			).map((badge) => badge.closest(".mica-vrow")?.querySelector(".mica-vrow-n")?.textContent ?? ""),
 		}));
 		expect(initialRoles.selected).toEqual([`v${expected.headNumber}`]);
 		expect(initialRoles.base).toEqual([`v${expected.parentNumber}`]);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-base-pick") as HTMLButtonElement).click();
-		});
+		// The host animates the dialog in after Auto has resolved. A moving
+		// compare button can leave the pointer at stale screen coordinates.
+		const basePicker = browser.$(
+			'.mica-versions-modal button[aria-label="Choose what the selected version is compared against"]',
+		);
+		await basePicker.waitForStable({ timeout: 8000, timeoutMsg: "Compare control did not settle" });
+		await basePicker.click();
 		await clickLatestMenuItem("Find version by number, label, hash, or date…");
 		await browser.waitUntil(
 			() => browser.executeObsidian(() => Boolean(document.querySelector(".mica-version-picker"))),
 			{ timeout: 8000, timeoutMsg: "the version picker did not open from the Compare menu" },
 		);
-		await browser.executeObsidian(() => {
-			const picker = Array.from(document.querySelectorAll<HTMLElement>(".mica-version-picker")).at(-1);
-			const input = picker?.querySelector<HTMLInputElement>("input.prompt-input");
-			if (!input) throw new Error("missing version picker search");
-			input.value = "baseline";
-			input.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "baseline" }));
-		});
+		await browser.$(".mica-version-picker input.prompt-input").setValue("baseline");
 		try {
 			await browser.waitUntil(
 				() =>
@@ -1858,7 +1870,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian((_, parentNumber) => {
-					const button = document.querySelector<HTMLButtonElement>(".mica-base-pick");
+					const button = document.querySelector<HTMLButtonElement>(".mica-versions-modal .mica-base-pick");
 					return (
 						!document.querySelector(".mica-version-picker") &&
 						(button?.textContent ?? "").includes(`v${parentNumber} · pinned`)
@@ -1866,53 +1878,49 @@ describe("production editor, actions, and focused-history upgrade", function () 
 				}, expected.parentNumber),
 			{ timeout: 8000, timeoutMsg: "choosing a picker row did not pin the comparison base" },
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-base-pick") as HTMLButtonElement).click();
-		});
+		await basePicker.click();
 		await clickLatestMenuItem("Head — the current version");
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian(
 					(_, headNumber) =>
-						(document.querySelector<HTMLButtonElement>(".mica-base-pick")?.textContent ?? "").includes(
-							`v${headNumber} · head`,
-						),
+						(
+							document.querySelector<HTMLButtonElement>(".mica-versions-modal .mica-base-pick")
+								?.textContent ?? ""
+						).includes(`v${headNumber} · head`),
 					expected.headNumber,
 				),
 			{ timeout: 8000, timeoutMsg: "explicit Head silently substituted another version" },
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-base-pick") as HTMLButtonElement).click();
-		});
+		await basePicker.click();
 		await clickLatestMenuItem("Auto — follow the selected version’s lineage");
-		await browser.executeObsidian(() => {
-			const root = Array.from(document.querySelectorAll<HTMLElement>(".mica-vrow")).find(
-				(row) => row.querySelector(".mica-vrow-n")?.textContent === "v1",
-			);
-			root?.click();
-		});
+		// Hit the title, not the surrounding row's checkbox: a real pointer selection
+		// lets Obsidian move keyboard focus before Mica replaces the timeline rows.
+		const rootTitle = browser.$(
+			`.mica-versions-modal .mica-vrow[data-mica-version="${expected.rootId}"] .mica-vrow-title .mica-vrow-n`,
+		);
+		expect(await rootTitle.getText()).toBe("v1");
+		await rootTitle.click();
 		await browser.waitUntil(
 			() =>
-				browser.executeObsidian(() => {
-					const button = document.querySelector<HTMLButtonElement>(".mica-base-pick");
+				browser.executeObsidian((_, rootId) => {
+					const button = document.querySelector<HTMLButtonElement>(".mica-versions-modal .mica-base-pick");
 					const selected = document
-						.querySelector(".mica-vrow-rolebadge.is-selected")
-						?.closest(".mica-vrow")
-						?.querySelector(".mica-vrow-n")?.textContent;
+						.querySelector(".mica-versions-modal .mica-vrow-rolebadge.is-selected")
+						?.closest<HTMLElement>(".mica-vrow");
 					return (
 						(button?.textContent ?? "").includes("auto: before first version") &&
-						selected === "v1" &&
+						selected?.dataset.micaVersion === rootId &&
+						selected.querySelector(".mica-vrow-n")?.textContent === "v1" &&
 						!document.querySelector(".mica-legacy-base-help")
 					);
-				}),
+				}, expected.rootId),
 			{
 				timeout: 8000,
 				timeoutMsg: "selecting a root version left stale Auto lineage controls or legacy recovery UI",
 			},
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement).click();
-		});
+		await closeMicaVersionHistory();
 	});
 
 	it("shows one navigator element for a combined section", async function () {
@@ -2050,9 +2058,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 				timeoutMsg: "hiding the raw HEAD incorrectly made its unchanged live content dirty",
 			},
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement).click();
-		});
+		await closeMicaVersionHistory();
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian(() => {
@@ -2108,9 +2114,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 				}, beforeScroll),
 			{ timeout: 8000, timeoutMsg: "selecting a version reset the timeline sidebar scroll position" },
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement).click();
-		});
+		await closeMicaVersionHistory();
 	});
 
 	it("renames tabs through Enter, Escape, and outside focus without false dirty state", async function () {
@@ -2179,7 +2183,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 			if (!input) throw new Error("missing rename input");
 			input.setSelectionRange(1, 1);
 		});
-		if (process.env.MICA_E2E_PROFILE === "mobile") {
+		if (process.env.MICA_E2E_PROFILE === "mobile-replay") {
 			await browser.executeObsidian(() => {
 				const input = document.querySelector<HTMLInputElement>(".mica-tab-chip .mica-rename");
 				input?.dispatchEvent(
@@ -2205,7 +2209,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 		await browser.executeObsidian(() => {
 			document.querySelector<HTMLInputElement>(".mica-tab-chip .mica-rename")?.select();
 		});
-		const mobileProfile = process.env.MICA_E2E_PROFILE === "mobile";
+		const mobileProfile = process.env.MICA_E2E_PROFILE === "mobile-replay";
 		const typeRename = async (value: string, selector = ".mica-tab-chip .mica-rename") => {
 			if (!mobileProfile) {
 				await browser.keys([value]);

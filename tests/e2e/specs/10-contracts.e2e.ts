@@ -33,6 +33,25 @@ async function createNote(path: string, content: string): Promise<void> {
 	);
 }
 
+/** Escape closes only the top overlay, without depending on Obsidian's close-button markup. */
+async function dismissModal(modal: "branch editor" | "history"): Promise<void> {
+	const overlayCounts = () =>
+		browser.executeObsidian(() => ({
+			history: document.querySelectorAll(".mica-versions-modal").length,
+			editor: document.querySelectorAll(".mica-lightbox").length,
+		}));
+	const editorOpen = modal === "branch editor" ? 1 : 0;
+	expect(await overlayCounts()).toEqual({ history: 1, editor: editorOpen });
+	await browser.keys(["Escape"]);
+	await browser.waitUntil(
+		async () => {
+			const { history, editor } = await overlayCounts();
+			return history === editorOpen && editor === 0;
+		},
+		{ timeout: 8_000, timeoutMsg: `Escape did not close only the ${modal}` },
+	);
+}
+
 const INNER = [":::tabs", ":::tab One", "original body", ":::", ":::tab Two", "second tab body", ":::", ":::"].join(
 	"\n",
 );
@@ -457,6 +476,7 @@ describe("runtime contracts (window.mica)", function () {
 	});
 
 	it("migrates the real legacy tabs shape losslessly", async function () {
+		const eol = (await readNote("Legacy Tabs.md")).includes("\r\n") ? "\r\n" : "\n";
 		await browser.executeObsidian(async ({ app, obsidian }) => {
 			const f = app.vault.getAbstractFileByPath("Legacy Tabs.md");
 			if (!(f instanceof obsidian.TFile)) throw new Error("fixture missing");
@@ -470,7 +490,6 @@ describe("runtime contracts (window.mica)", function () {
 		});
 
 		const doc = await readNote("Legacy Tabs.md");
-		expect(/^mica-id:\s*[0-9a-f-]+$/m.test(doc)).toBe(true);
 		expect(doc).not.toContain("`````tabs");
 		expect(doc).toContain("tab: Kernel"); // friendly, closer-free syntax
 		expect(doc).toContain("tab: Frame Gate");
@@ -484,6 +503,9 @@ describe("runtime contracts (window.mica)", function () {
 		// the doc rewrite the previous wait caught) — wait for that OUTCOME, not a
 		// point-in-time snapshot, so the central ledger/version assertions aren't racy.
 		const migrated = await historyPaths("Legacy Tabs.md");
+		// The quoted UUIDv7 anchor of this fixture must match its real history store.
+		expect(migrated.noteId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+		expect(doc.split(eol, 5)).toEqual(["---", `mica-id: "${migrated.noteId}"`, "---", "", "# Legacy Tabs"]);
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian(
@@ -756,13 +778,7 @@ describe("runtime contracts (window.mica)", function () {
 		expect(c.delBg).not.toBe("rgba(0, 0, 0, 0)");
 		expect(c.insBg).not.toBe("rgba(0, 0, 0, 0)");
 		expect(c.delBg).not.toBe(c.insBg); // red vs green
-		await browser.executeObsidian(() =>
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLElement | null)?.click(),
-		);
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8_000,
-			timeoutMsg: "compare modal did not close",
-		});
+		await dismissModal("history");
 	});
 
 	it("branch editor preserves a stored version's CRLF line endings", async function () {
@@ -817,10 +833,8 @@ describe("runtime contracts (window.mica)", function () {
 			return host.micaEditor?.getValue() ?? "";
 		});
 		expect(value).toBe("tab: Main\r\nline one\r\nline two\r\n");
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-lightbox .modal-close-button") as HTMLButtonElement | null)?.click();
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
+		await dismissModal("branch editor");
+		await dismissModal("history");
 	});
 
 	it("smart auto-save ignores structural churn, versions only real content", async function () {

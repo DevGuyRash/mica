@@ -22,10 +22,15 @@ export function pinPanel(panel: HTMLElement, anchor: () => HTMLElement, align: "
 		panel.style.top = Math.max(top, Math.min(y, top + height - box.height)) + "px";
 	};
 	position();
+	// The content can grow after placement without a window resize (for
+	// example, when the navigator expands branches from a compact state).
+	const resize = new ResizeObserver(position);
+	resize.observe(panel);
 	owner.addEventListener("resize", position);
 	viewport?.addEventListener("resize", position);
 	viewport?.addEventListener("scroll", position);
 	return () => {
+		resize.disconnect();
 		owner.removeEventListener("resize", position);
 		viewport?.removeEventListener("resize", position);
 		viewport?.removeEventListener("scroll", position);

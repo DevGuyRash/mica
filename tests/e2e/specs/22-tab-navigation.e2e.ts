@@ -107,6 +107,7 @@ async function withDeckPane(check: (wide: boolean) => Promise<void>) {
 }
 async function showIndex() {
 	await $(toggle).waitForDisplayed();
+	await $(toggle).waitForStable();
 	await $(toggle).click();
 	await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
 }
@@ -326,15 +327,15 @@ describe("Mica tab navigation", function () {
 
 	it("uses the visible insertion gap after a wheel scroll during a tab drag", async function () {
 		await withDeckPane(async (wide) => {
-			const axes = wide ? ["row", "side"] : ["row"];
+			const axes = wide ? ["row", "side", "side-to-row"] : ["row"];
 			for (const axis of axes) {
 				const side = axis === "side";
 				const file = "Rail drag " + axis + ".md";
 				const source = deck("drag-" + axis, 32);
 				await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
 				await mount(file, "live", 32, 750);
-				if (side) await showIndex();
-				const measure = () =>
+				if (axis !== "row") await showIndex();
+				const measure = (verticalAxis = side) =>
 					browser.executeObsidian(
 						(_, q, vertical) => {
 							const list = document.querySelector<HTMLElement>(q)!;
@@ -354,14 +355,16 @@ describe("Mica tab navigation", function () {
 								gap,
 								delta: edge(eighth) - edge(first),
 								target: edge(eighth),
+								width: list.clientWidth,
 								dragging: document.body.hasClass("mica-dnd-active"),
 							};
 						},
 						nav,
-						side,
+						verticalAxis,
 					);
 				await centerList();
-				const before = await measure();
+				await $(nav).waitForStable();
+				let before = await measure(axis !== "row");
 				// Hold the source over the next gap. Bring the eighth tab under
 				// the same pointer and release without another pointermove.
 				await browser
@@ -371,6 +374,22 @@ describe("Mica tab navigation", function () {
 					.move({ ...before.gap, duration: 220 })
 					.perform(true);
 				await browser.waitUntil(async () => (await measure()).dragging);
+				if (axis === "side-to-row") {
+					// Keep the pointer down across the real side-index breakpoint.
+					// The same tab list now offers horizontal insertion targets.
+					await mount(file, "live", 32, 430);
+					await browser.waitUntil(
+						async () => (await $(nav).getAttribute("aria-orientation")) === "horizontal",
+					);
+					await centerList();
+					await $(nav).waitForStable();
+					before = await measure();
+					expect(before.dragging).toBe(true);
+					await browser
+						.action("pointer", { id: "held-tab" })
+						.move({ ...before.gap, duration: 160 })
+						.perform(true);
+				}
 				await browser
 					.action("wheel")
 					.scroll({ origin: $(nav), x: 0, y: 0, deltaX: 0, deltaY: before.delta, duration: 0 })
@@ -380,6 +399,18 @@ describe("Mica tab navigation", function () {
 					timeout: 3300,
 					timeoutMsg: "The eighth tab did not reach the held pointer in the " + axis,
 				});
+				if (wide && axis === "row") {
+					// A toolbar can take more room while the pointer is held. Its
+					// resize must not pull the scrolled rail back to the active tab.
+					await browser.executeObsidian((_, q) => {
+						const tools = document.querySelector<HTMLElement>(q + " .mica-tab-nav-sticky")!;
+						tools.style.paddingInlineEnd = parseFloat(getComputedStyle(tools).paddingInlineEnd) + 12 + "px";
+					}, root);
+					await $(nav).waitForStable();
+					const after = await measure();
+					expect(after.width).toBeLessThan(before.width);
+					expect(Math.abs(after.target + 1 - gap)).toBeLessThanOrEqual(1);
+				}
 				await browser.waitUntil(
 					() =>
 						browser.executeObsidian(
@@ -413,6 +444,335 @@ describe("Mica tab navigation", function () {
 							);
 						}),
 					{ timeout: 5500, timeoutMsg: "The drop missed the visible gap after tab 8 in the " + axis },
+				);
+			}
+		});
+	});
+
+	it("does not substitute a tab gap that moves under pointerup before repaint", async function () {
+		await withDeckPane(async () => {
+			const file = "Tab gap changes during release.md";
+			const source = deck("release-gap-race", 24)
+				.replace("tab: Overview", "tab: One")
+				.replace("tab: Asset families", "tab: Two")
+				.replace("tab: Style and presentation", "tab: Three")
+				.replace("tab: Rig patterns", "tab: Four");
+			await seedAndOpenNote(file, source, { mode: "live", overwriteExisting: true });
+			await mount(file, "live", 24, 750);
+			await centerList();
+			await $(nav).waitForStable();
+			const points = await browser.executeObsidian((_, q) => {
+				const list = document.querySelector<HTMLElement>(q)!;
+				const chips = list.querySelectorAll(".mica-tab-chip");
+				const rect = (i: number) => chips[i].getBoundingClientRect();
+				const gap = (i: number) => (rect(i).right + rect(i + 1).left) / 2;
+				const first = rect(0);
+				const from = { x: Math.round(first.left + 12), y: Math.round(first.top + first.height / 2) };
+				const to = { x: Math.round(gap(1)), y: from.y };
+				const edge = list.getBoundingClientRect();
+				if (to.x >= edge.left + list.clientLeft + list.clientWidth - 3)
+					throw new Error("Second gap is not visible");
+				const probe = { recorder: new AbortController(), shift: 0, next: NaN };
+				(window as Window & { micaReleaseProbe?: typeof probe }).micaReleaseProbe = probe;
+				// Register before the native press installs the plugin's window
+				// capture listener. The layout moves in the same release event,
+				// with no opportunity to paint the replacement offer first.
+				window.addEventListener(
+					"pointerup",
+					() => {
+						const previous = list.scrollLeft;
+						const shift = gap(2) - gap(1);
+						list.scrollLeft += shift;
+						probe.shift = list.scrollLeft - previous;
+						probe.next = gap(2);
+					},
+					{ capture: true, once: true, signal: probe.recorder.signal },
+				);
+				return { from, to };
+			}, nav);
+			try {
+				const pointer = () => browser.action("pointer", { id: "tab-release-race" });
+				await pointer()
+					.move(points.from)
+					.down()
+					.move({ ...points.to, duration: 145 })
+					.perform(true);
+				await browser.waitUntil(() =>
+					browser.executeObsidian((_, x) => {
+						const box = document.querySelector(".mica-drop-indicator")?.getBoundingClientRect();
+						return !!box?.height && Math.abs(box.left + box.width / 2 - x) < 3;
+					}, points.to.x),
+				);
+				await pointer().up().perform();
+				const verdict = await browser.executeObsidian(
+					async ({ app, obsidian }, path, exact) => {
+						const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+						const file = app.vault.getFileByPath(path);
+						const probe = (window as Window & { micaReleaseProbe?: { shift: number; next: number } })
+							.micaReleaseProbe;
+						return {
+							shift: probe?.shift ?? 0,
+							next: probe?.next ?? NaN,
+							editor: view?.file?.path === path && view.editor.getValue() === exact,
+							disk: !!file && (await app.vault.read(file)) === exact,
+						};
+					},
+					file,
+					source,
+				);
+				expect(verdict.shift).toBeGreaterThan(10);
+				expect(Math.abs(verdict.next - points.to.x)).toBeLessThan(3);
+				expect(verdict.editor && verdict.disk).toBe(true);
+			} finally {
+				await browser.executeObsidian(() => {
+					const state = window as Window & { micaReleaseProbe?: { recorder: AbortController } };
+					state.micaReleaseProbe?.recorder.abort();
+					delete state.micaReleaseProbe;
+				});
+			}
+		});
+	});
+
+	it("only offers drops at visible row, side index and RTL tab boundaries", async function () {
+		await withDeckPane(async (wide) => {
+			const cases = wide ? ["tools", "row", "side", "rtl"] : ["tools", "row"];
+			for (const axis of cases) {
+				const side = axis === "side";
+				const rtl = axis === "rtl";
+				const file = "Clipped insertion " + axis + ".md";
+				const original = deck("edge-" + axis, 32);
+				await seedAndOpenNote(file, original, { mode: "live", overwriteExisting: true });
+				await mount(file, "live", 32, 750);
+				if (side) await showIndex();
+				if (rtl)
+					await browser.executeObsidian((_, q) => {
+						document.querySelector<HTMLElement>(q)!.dir = "rtl";
+					}, root);
+				await centerList();
+				await $(nav).waitForStable();
+				const start = await browser.executeObsidian((_, q) => {
+					const first = document.querySelector(q + " .mica-tab-chip")!.getBoundingClientRect();
+					return { x: Math.round(first.x + first.width / 2), y: Math.round(first.y + first.height / 2) };
+				}, nav);
+				const move = () => browser.action("pointer", { id: "edge-tab" });
+				await move()
+					.move(start)
+					.down()
+					.move({ ...start, x: start.x + 16, duration: 160 })
+					.perform(true);
+				await browser.waitUntil(() => browser.executeObsidian(() => document.body.hasClass("mica-dnd-active")));
+				// Partially reveal tab 18. Its real trailing gap now sits under the
+				// fixed tools or below the index. For RTL use a visible gap between
+				// two unequal-width chips to distinguish logical and physical edges.
+				const pos = await browser.executeObsidian(
+					(_, q, vertical, reverse) => {
+						const rail = document.querySelector<HTMLElement>(q)!;
+						const box = rail.getBoundingClientRect();
+						const chips = rail.querySelectorAll(".mica-tab-chip");
+						const left = box.left + rail.clientLeft;
+						const top = box.top + rail.clientTop;
+						const edge = vertical ? top + rail.clientHeight : reverse ? left : left + rail.clientWidth;
+						if (vertical) rail.scrollTop += chips[17].getBoundingClientRect().bottom - edge - 6;
+						else if (!reverse) rail.scrollLeft += chips[17].getBoundingClientRect().right - edge - 6;
+						const point = (p: number) =>
+							vertical
+								? { x: Math.round(left + rail.clientWidth / 2), y: Math.round(p) }
+								: { x: Math.round(p), y: Math.round(top + rail.clientHeight / 2) };
+						const last = chips[17].getBoundingClientRect();
+						const middle =
+							(chips[1].getBoundingClientRect().left + chips[2].getBoundingClientRect().right) / 2;
+						return {
+							edge,
+							outside: point(edge + (reverse ? -5 : 5)),
+							inside: point(reverse ? middle : edge - 4),
+							middle,
+							clipped: vertical
+								? last.top < edge && last.bottom > edge
+								: last.left < edge && last.right > edge,
+						};
+					},
+					nav,
+					side,
+					rtl,
+				);
+				if (!rtl) expect(pos.clipped).toBe(true);
+				const marker = () =>
+					browser.executeObsidian((_, vertical) => {
+						const bar = document.querySelector(".mica-drop-indicator")?.getBoundingClientRect();
+						if (!bar || !bar.width || !bar.height) return null;
+						return vertical ? bar.bottom : bar.right;
+					}, side);
+				await move()
+					.move({ ...pos.outside, duration: 180 })
+					.perform(true);
+				expect(await marker()).toBeNull();
+				if (axis !== "tools") {
+					await move()
+						.move({ ...pos.inside, duration: 100 })
+						.perform(true);
+					const end = await marker();
+					expect(end).not.toBeNull();
+					if (rtl) expect(Math.abs(end! - pos.middle)).toBeLessThan(3);
+					else {
+						expect(end!).toBeLessThanOrEqual(pos.edge);
+						expect(end!).toBeGreaterThan(pos.edge - 4);
+					}
+				}
+				await move().up().perform();
+				const order = rtl
+					? /tab: Asset families\s+Panel 2 content\s+tab: Overview\s+Panel 1 content\s+tab: Style/
+					: /tab: Challenge 18\s+Panel 18 content\s+tab: Overview\s+Panel 1 content\s+tab: Challenge 19/;
+				await browser.waitUntil(
+					async () => {
+						const content = await browser.executeObsidian(async ({ app, obsidian }) => {
+							const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView)!;
+							return view.file && view.getViewData() === (await app.vault.read(view.file))
+								? view.getViewData()
+								: "";
+						});
+						return axis === "tools" ? content === original : order.test(content);
+					},
+					{ timeout: 5500, timeoutMsg: "The drop did not match the visible marker in " + axis },
+				);
+			}
+		});
+	});
+
+	it("respects nested tab-body and grid-cell caps before and during a drag", async () => {
+		await withDeckPane(async () => {
+			for (const mode of ["behind", "moves", "visible", "cell-moves"]) {
+				const inCell = mode === "cell-moves";
+				const moves = mode === "moves" || inCell;
+				const path = "Nested rail " + mode + ".md";
+				const source = [
+					"---",
+					"mica-id: " + crypto.randomUUID(),
+					"---",
+					"",
+					"Opening.",
+					"",
+					"```mica id=nested-rail-" + mode,
+					":::tabs",
+					":::tab Outer",
+					...(inCell ? [":::grid {cols=1}", ":::cell"] : []),
+					":::tabs",
+					...["First", "Second", "Third"].map((title) => `:::tab ${title}\n${title} contents.\n:::`),
+					":::",
+					"",
+					...Array.from({ length: 18 }, (_, i) => "Line " + i + ".\n"),
+					...(inCell ? [":::", ":::"] : []),
+					":::",
+					":::tab Other",
+					"Other contents.",
+					":::",
+					":::",
+					"```",
+					"",
+					"End.",
+				].join("\n");
+				await seedAndOpenNote(path, source, { mode: "live", overwriteExisting: true });
+				await mount(path, "live", 5, 750);
+				const rail = root + " .mica-tab-body .mica-tab-nav";
+				await browser.executeObsidian((_, q) => {
+					const block = document.querySelector<HTMLElement>(q)!;
+					block.style.setProperty("--mica-content-max-height", "180px");
+					block.scrollIntoView({ block: "center", behavior: "instant" });
+				}, root);
+				await $(rail).waitForStable();
+				const points = await browser.executeObsidian(
+					(_, q, scenario, scrolling, cell) => {
+						const list = document.querySelector<HTMLElement>(q)!;
+						const body = list.closest<HTMLElement>(cell ? ".mica-cell" : ".mica-tab-body")!;
+						const cap = body.getBoundingClientRect().top;
+						const chips = list.querySelectorAll<HTMLElement>(".mica-tab-chip");
+						// Put the cap through the middle of a chip. The same chip now
+						// has one visibly hittable portion and one behind the cap.
+						if (!scrolling) body.scrollTop += chips[0].getBoundingClientRect().top - cap + 13;
+						const first = chips[0].getBoundingClientRect(),
+							second = chips[1].getBoundingClientRect();
+						const y = Math.round((Math.max(first.top, cap) + first.bottom) / 2);
+						const start = { x: Math.round(first.left + 15), y };
+						const target = {
+							x: Math.round(second.right - 18),
+							y: scenario === "behind" ? Math.round(cap - 4) : y,
+						};
+						const hit = ({ x, y }: typeof start) =>
+							document.elementFromPoint(x, y)?.closest(".mica-tab-chip");
+						if (
+							hit(start) !== chips[0] ||
+							target.y < second.top ||
+							target.y > second.bottom ||
+							(scenario === "behind" ? !!hit(target) : hit(target) !== chips[1])
+						)
+							throw Error("The capped rail did not expose the intended target in " + scenario);
+						return { start, target, cap };
+					},
+					rail,
+					mode,
+					moves,
+					inCell,
+				);
+				const pointer = () => browser.action("pointer", { id: "nested-tab" });
+				await pointer()
+					.move(points.start)
+					.down()
+					.move({ ...points.target, duration: 160 })
+					.perform(true);
+				if (moves)
+					await browser.executeObsidian(
+						(_, q, cell) => {
+							const list = document.querySelector<HTMLElement>(q)!;
+							const body = list.closest<HTMLElement>(cell ? ".mica-cell" : ".mica-tab-body")!;
+							body.scrollTop +=
+								list.getBoundingClientRect().bottom - body.getBoundingClientRect().top + 6;
+						},
+						rail,
+						inCell,
+					);
+				// Hold beyond the actual spring activation interval, without a
+				// pointermove to disguise a missing scroll invalidation.
+				await pointer().pause(450).perform(true);
+				const positive = mode === "visible";
+				const seen = await browser.executeObsidian(
+					(_, q, p) => {
+						const list = document.querySelector<HTMLElement>(q)!;
+						const bar = document.querySelector(".mica-drop-indicator")?.getBoundingClientRect();
+						return {
+							drag: document.body.hasClass("mica-dnd-active"),
+							hit: !!document.elementFromPoint(p.x, p.y)?.closest(".mica-tab-chip"),
+							active: list.querySelector(".mica-tab-btn.is-active")?.textContent?.trim(),
+							marker: bar?.width ? bar.top : null,
+						};
+					},
+					rail,
+					points.target,
+				);
+				expect(seen.drag).toBe(true);
+				expect(seen.hit).toBe(positive);
+				expect(seen.active).toBe(positive ? "Second" : "First");
+				if (positive) expect(seen.marker).toBeGreaterThanOrEqual(points.cap);
+				else expect(seen.marker).toBeNull();
+				await pointer().up().perform();
+				await browser.waitUntil(
+					() =>
+						browser.executeObsidian(
+							async ({ app, obsidian }, before, moved) => {
+								const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView)!;
+								const editor = view.getViewData();
+								if (!view.file || editor !== (await app.vault.read(view.file))) return false;
+								return moved
+									? /:::tab Second\s+Second contents\.\s+:::\s+:::tab First\s+First contents\./.test(
+											editor,
+										)
+									: editor === before;
+							},
+							source,
+							positive,
+						),
+					{
+						timeout: 5500,
+						timeoutMsg: "The committed nested order did not match the visible marker in " + mode,
+					},
 				);
 			}
 		});

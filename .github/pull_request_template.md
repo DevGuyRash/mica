@@ -8,7 +8,7 @@ Describe the problem and resulting behavior.
 - Source/build/asset checks actually completed:
 - Official scanner-rule preflight errors and warning dispositions:
 - Actual Community preview or release report, if available (include its SHA):
-- Native/mobile/Sync/storage acceptance still pending:
+- Native/mobile/storage acceptance still pending:
 
 Local scanner rules, GitHub checks and official Community review are separate
 results. Record unavailable evidence honestly; do not fabricate a report or

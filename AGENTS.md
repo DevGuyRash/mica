@@ -36,8 +36,7 @@ Keep the source SHA, actual checks and any unavailable checks explicit in the
 PR. Follow [RELEASING.md](RELEASING.md) for the complete procedure.
 
 WHEN using the local preflight THEN you SHALL run `pnpm run lint:obsidian`
-separately from broader checks, within the authorized scope. It combines the
-official source rules with local `lint:review-css` tripwires. Native DOM
+separately from broader checks, within the authorized scope. It combines the official source rules, `lint:scanner-css` (the pinned scanner’s Stylelint rules), and local `lint:review-css` tripwires. Native DOM
 creation in plugin source is an error. Keep other warnings visible and review
 them without suppressing rules. Do not introduce stylesheet priority overrides,
 `:has()`, or the rejected decoration longhands; use owned state classes and CSS
@@ -62,7 +61,7 @@ pnpm run build
 pnpm run check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all -- --check
-pnpm run e2e
+pnpm run e2e:latest
 ```
 
 The aggregate `check` includes the storage fallback fixture and
@@ -71,14 +70,9 @@ cancellation, recovery publication, authority guards, and existing-view refresh
 through the real plugin entry point, storage, engine, and WASM with host/UI
 boundaries mocked. These fixtures require WASM generated from the same current source. A clean checkout must
 build first; do not substitute another candidate's generated artifacts.
-It also runs `pnpm run test:e2e-config`, which exercises the real WDIO profile
-capabilities against commit-pinned launcher-maintainer compatibility evidence.
-This configuration check is not a native E2E run. Preserve the manifest minimum
-and oldest-compatible installer target; a cached newer pair or current-app QA
-does not replace minimum-version acceptance. See `RELEASING.md` for the exact
-app availability boundary and source attribution.
+It also runs `pnpm run test:e2e-config`, which checks the real WDIO capabilities, including optional older probes backed by commit-pinned launcher evidence. This is not a native E2E run. Run the required desktop suite on the current public stable app and installer, and keep the older install minimum separate from advertised support. See `RELEASING.md`.
 
-WHEN claiming full native/device qualification THEN you SHALL additionally run:
+WHEN claiming full desktop and touch-emulation qualification THEN you SHALL additionally run:
 
 ```sh
 cargo build --release -p mica-cli --locked
@@ -88,24 +82,20 @@ pnpm run audit:prod
 cargo deny check advisories
 pnpm run test:version-stress
 pnpm run e2e:mobile
-pnpm run e2e:minimum
-pnpm run e2e:latest
 ```
 
 WHEN you add, rename, split, or remove a mandatory verification gate THEN you
 SHALL update the human release procedure and this command inventory in the same
 change. Keep authorized automation consistent. You SHALL name the stage that
-passed and not imply full runtime/device acceptance from a subset.
+passed and not imply broader runtime acceptance from a subset.
+
+The required desktop gate runs the whole desktop inventory. The required mobile-emulation gate runs the dedicated [touch inventory](tests/e2e/mobile), not a narrower selection of desktop cases. Cover pointer reach, viewport constraints and persisted effects through trusted touch. `pnpm run e2e:mobile:replay` is the old desktop inventory on the emulated phone for diagnosis only; preserve and investigate genuine product failures. [Physical-device smoke](RELEASING.md#optional-physical-device-smoke) is optional. Do not infer its results from emulation.
 
 The shared `docs/RELEASE-CONTRACT.md` is canonical in Viewgram and vendored here
 with exact file hashes plus a full upstream commit pin. Release tooling changes
 SHALL run `pnpm run test:release`, `pnpm run release:parity` and
-`pnpm run check:release`. `pnpm run release:validate` composes the source/build/asset gates, protocol tests
-and Obsidian preflight used by hosted publication. `pnpm run release:qualify`
-adds native default/minimum/mobile profiles; `pnpm run release:advisory` owns the
-moving desktop-latest canary. Device, Sync, storage and official Community
-results remain separate evidence and may not be inferred from hosted checks.
-The workflow validates main pushes and publishes only new manifest versions;
+`pnpm run check:release`. `pnpm run release:validate` composes the source/build/asset gates, protocol tests and Obsidian preflight used by hosted publication. `pnpm run release:qualify` adds the current stable desktop and mobile-emulation profiles; `pnpm run release:advisory` runs an optional earlier-version probe. Desktop and touch-emulation qualification, storage cutover and official Community results remain separate evidence and may not be inferred from hosted checks. Two-device Obsidian Sync testing is optional, not a release or activation gate.
+The workflow validates `review` and `main` pushes and publishes only new manifest versions from `main`;
 manual dispatch remains available for retries. Existing immutable releases are
 preserved. New persistent credentials or permission expansion still need the
 owner's approval.

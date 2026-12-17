@@ -1,5 +1,5 @@
 import { setIcon, type App } from "obsidian";
-import { mountActionMenu, openActionMenuAt, type ActionSpec } from "./actionMenu";
+import { mountActionMenu, type ActionSpec } from "./actionMenu";
 import { packResponsiveActions, type ResponsiveActionCandidate } from "./responsiveActions";
 
 export interface ResponsiveActionStripOptions {
@@ -139,10 +139,13 @@ export function mountResponsiveActionStrip(
 			if (!current) return;
 			// A grouped action's button opens its options rather than silently
 			// performing one of them — the label names the group, not a choice.
-			if (current.children?.length) openActionMenuAt(current.children, button);
+			if (current.children?.length) menu.openGroup(button, current.children);
 			else current.run();
 		});
-		if (action.children?.length) button.setAttribute("aria-haspopup", "menu");
+		if (action.children?.length) {
+			button.setAttribute("aria-haspopup", "menu");
+			button.setAttribute("aria-expanded", "false");
+		}
 		directButtons.set(action.id, button);
 		return button;
 	};

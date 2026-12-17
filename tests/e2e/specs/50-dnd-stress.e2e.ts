@@ -1,4 +1,4 @@
-import { browser, expect } from "@wdio/globals";
+import { $, browser, expect } from "@wdio/globals";
 import { seedAndOpenNote as seedAndOpen } from "../helpers";
 
 /**
@@ -25,6 +25,178 @@ async function docContains(pred: string): Promise<string> {
 	return browser.executeObsidian(({ app, obsidian }, _p) => {
 		return app.workspace.getActiveViewOfType(obsidian.MarkdownView)?.editor.getValue() ?? "";
 	}, pred);
+}
+
+type MoveNote = {
+	file: string;
+	sourceId: string;
+	target: "below-group" | { prependIn: string };
+	before: string;
+	after: string;
+};
+
+type MoveProbe = {
+	transactions: { before: string; after: string; ranges: number[][] }[];
+	dispose(): void;
+};
+type MoveWindow = Window & { micaMoveProbe?: MoveProbe };
+
+/** Move the first callout through the live grip. The footer isn't a root gap,
+ * and the padding above a tab's first region belongs to the outer block. */
+async function moveFirstCallout({ file, sourceId, target, before, after }: MoveNote) {
+	await seedAndOpen(file, before);
+	const block = (id: string) => '.mica-lp[data-mica-block-id="' + id + '"]';
+	const first = ' .mica-tab-panel.is-active .mica-tab-body > .mica-region[data-mica-idx="0"]';
+	const source = block(sourceId) + first;
+	const grip = source + " > .mica-region-tools .mica-region-grip";
+	const below = target === "below-group";
+	const edge = below ? block(sourceId) + " > .mica-block-body > .mica-tabs" : block(target.prependIn) + first;
+	await $(grip).waitForExist();
+	await $(grip).waitForStable();
+	await $(edge).waitForExist();
+	await $(edge).waitForStable();
+
+	const pointer = () => browser.action("pointer", { id: "first-callout" });
+	try {
+		const start = await browser.executeObsidian(
+			({ app, obsidian, require }, path, original, handle) => {
+				const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+				if (view?.file?.path !== path || view.editor.getValue() !== original)
+					throw new Error("Wrong initial note");
+				const grip = view.containerEl.querySelector<HTMLElement>(handle)!;
+				// A single final copy alone cannot exclude a separate deletion and insertion.
+				const { EditorView } = require("@codemirror/view") as typeof import("@codemirror/view");
+				const { StateEffect, Compartment } = require("@codemirror/state") as typeof import("@codemirror/state");
+				const cm = EditorView.findFromDOM(grip.closest<HTMLElement>(".cm-editor")!);
+				if (!cm || cm.state.doc.toString() !== original) throw new Error("Expected the active note editor");
+				const recorder = new Compartment();
+				const probe: MoveProbe = {
+					transactions: [],
+					dispose() {
+						delete (window as MoveWindow).micaMoveProbe;
+						cm.dispatch({ effects: recorder.reconfigure([]) });
+					},
+				};
+				(window as MoveWindow).micaMoveProbe = probe;
+				const listener = EditorView.updateListener.of(({ transactions }) => {
+					for (const tr of transactions) {
+						if (!tr.docChanged) continue;
+						const ranges: number[][] = [];
+						tr.changes.iterChangedRanges((from, to) => ranges.push([from, to]));
+						probe.transactions.push({
+							before: tr.startState.doc.toString(),
+							after: tr.newDoc.toString(),
+							ranges,
+						});
+					}
+				});
+				cm.dispatch({ effects: StateEffect.appendConfig.of(recorder.of(listener)) });
+				const r = grip.getBoundingClientRect();
+				return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+			},
+			file,
+			before,
+			grip,
+		);
+		await pointer().move(start).perform(true);
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					(_, selector, p) =>
+						!!document.querySelector(selector)?.contains(document.elementFromPoint(p.x, p.y)),
+					grip,
+					start,
+				),
+			{ timeoutMsg: "Source grip does not own the pointer" },
+		);
+		await pointer()
+			.down()
+			.move({ x: start.x - 8, y: start.y + 2, duration: 90 })
+			.perform(true);
+		await browser.waitUntil(() =>
+			browser.executeObsidian(
+				(_, selector) => !!document.querySelector(selector)?.hasClass("mica-dragging"),
+				source,
+			),
+		);
+		const point = await browser.executeObsidian(
+			(_, selector, atRoot) => {
+				const el = document.querySelector<HTMLElement>(selector)!;
+				const r = el.getBoundingClientRect();
+				const y = atRoot
+					? (r.bottom + el.closest(".mica-block-body")!.getBoundingClientRect().bottom) / 2
+					: r.top + 5;
+				return { x: Math.round(r.left + Math.min(40, r.width / 2)), y: Math.round(y) };
+			},
+			edge,
+			below,
+		);
+		await pointer()
+			.move({ ...point, duration: 160 })
+			.perform(true);
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					(_, selector, atRoot, p) => {
+						const el = document.querySelector<HTMLElement>(selector)!;
+						const owner = el.closest(atRoot ? ".mica-block-body" : ".mica-tab-body")!;
+						const r = el.getBoundingClientRect();
+						const hit = document.elementFromPoint(p.x, p.y);
+						const owned = atRoot
+							? hit === owner && p.y >= r.bottom && p.y < owner.getBoundingClientRect().bottom
+							: el.contains(hit);
+						const marker = document.querySelector<HTMLElement>("body > .mica-drop-indicator");
+						if (
+							!owned ||
+							!owner.hasClass("mica-drop-inside") ||
+							!marker?.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+						)
+							return false;
+						const bar = marker.getBoundingClientRect();
+						return (
+							bar.left <= p.x &&
+							p.x < bar.right &&
+							bar.top >= 0 &&
+							bar.bottom <= innerHeight &&
+							bar.height > 0 &&
+							Math.abs(bar.top + bar.height / 2 - (atRoot ? r.bottom : r.top)) <= 5
+						);
+					},
+					edge,
+					below,
+					point,
+				),
+			{ timeoutMsg: "Expected the insertion line at the physically owned destination" },
+		);
+		await pointer().up().perform();
+
+		const result = await browser.executeObsidian(async ({ app, obsidian }, path) => {
+			const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+			if (view?.file?.path !== path || document.body.hasClass("mica-dnd-active"))
+				throw new Error("Drop did not settle in its note");
+			await view.save();
+			return {
+				disk: await app.vault.adapter.read(path),
+				editor: view.editor.getValue(),
+				transactions: (window as MoveWindow).micaMoveProbe!.transactions,
+			};
+		}, file);
+		expect(result.editor).toBe(after);
+		expect(result.disk).toBe(after);
+		expect(result.transactions).toHaveLength(1);
+		const [move] = result.transactions;
+		expect(move.before).toBe(before);
+		expect(move.after).toBe(after);
+		expect(move.ranges).toHaveLength(below ? 1 : 2);
+		if (!below) expect(move.ranges[0][1]).toBeLessThan(move.ranges[1][0]);
+	} finally {
+		const dragging = await browser.executeObsidian(() => {
+			(window as MoveWindow).micaMoveProbe?.dispose();
+			return document.body.hasClass("mica-dnd-active");
+		});
+		if (dragging) await browser.keys(["Escape"]);
+		await browser.releaseActions();
+	}
 }
 
 describe("drag & drop stress", function () {
@@ -309,110 +481,99 @@ describe("drag & drop stress", function () {
 });
 
 describe("round 7: column integrity + friendly-form safety", function () {
-	it("same-column reorder bubbles within the column — the other column is untouched", async function () {
-		await seedAndOpen(
-			"ColBubble.md",
-			"Intro.\n\n```mica id=cb-1\n:::grid {cols=2}\n:::cell\na\n:::\n:::cell\nb\n:::\n:::cell\nc\n:::\n:::cell\nd\n:::\n:::cell\ne\n:::\n:::cell\nf\n:::\n:::\n```\n",
-		);
-		await waitForSelector(".mica-lp .mica-cell", 6);
-		await browser.executeObsidian(async () => {
-			const cells = Array.from(document.querySelectorAll(".mica-lp .mica-cell")) as HTMLElement[];
-			const a = cells[0]; // col 0, row 0
-			const e5 = cells[4]; // "e": col 0, row 2
-			const handle = a.querySelector(".mica-cell-tool") as HTMLElement;
-			const ra = a.getBoundingClientRect();
-			const re = e5.getBoundingClientRect();
-			const opts = (x: number, y: number): PointerEventInit => ({
-				bubbles: true,
-				cancelable: true,
-				clientX: x,
-				clientY: y,
-				button: 0,
-				pointerId: 1,
-			});
-			handle.dispatchEvent(new PointerEvent("pointerdown", opts(ra.left + 10, ra.top + 10)));
-			window.dispatchEvent(new PointerEvent("pointermove", opts(ra.left + 30, ra.top + 40)));
-			await new Promise((r) => setTimeout(r, 30));
-			// Below e, inside e's column band — refreshed until the drop is live.
-			let dropX = re.left + 20;
-			let dropY = re.bottom + 2;
-			for (let tries = 0; tries < 30; tries++) {
-				const fresh = e5.getBoundingClientRect();
-				dropX = fresh.left + 20;
-				dropY = fresh.bottom + 2;
-				window.dispatchEvent(new PointerEvent("pointermove", opts(dropX, dropY)));
-				const ind = document.querySelector(".mica-drop-indicator") as HTMLElement | null;
-				if (ind && ind.style.display !== "none") break;
-				await new Promise((r) => setTimeout(r, 100));
-			}
-			window.dispatchEvent(new PointerEvent("pointerup", opts(dropX, dropY)));
+	for (const placement of ["even", "wide-left", "wide-right", "compact", "theme-offset"]) {
+		it(`same-column reorder bubbles within the column and leaves its neighbor untouched (${placement})`, async function () {
+			const id = "cb-" + placement;
+			const root = '.mica-lp[data-mica-block-id="' + id + '"] .mica-grid';
+			await seedAndOpen(
+				"ColBubble-" + placement + ".md",
+				"Intro.\n\n```mica id=" +
+					id +
+					(placement === "compact" ? "\n:::grid {cols=3}" : "\n:::grid {cols=2}") +
+					"\n:::cell\na\n:::\n:::cell\nb\n:::\n:::cell\nc\n:::\n:::cell\nd\n:::\n:::cell\ne\n:::\n:::cell\nf\n:::\n:::\n```\n",
+			);
+			await waitForSelector(root + " .mica-cell", 6);
+			await browser.executeObsidian(
+				async (_, selector, layout) => {
+					const grid = document.querySelector<HTMLElement>(selector)!;
+					if (layout === "compact") {
+						grid.style.gridTemplateColumns = "30px 30px 1fr";
+						grid.style.gap = "6px";
+					} else if (layout.startsWith("wide"))
+						grid.style.gridTemplateColumns = layout === "wide-left" ? "3fr 1fr" : "1fr 3fr";
+					const cells = grid.querySelectorAll<HTMLElement>(".mica-cell");
+					const col = layout === "wide-right" ? 1 : 0;
+					const source = cells[col];
+					const grip = source.querySelector<HTMLElement>(".mica-cell-tool")!;
+					const destination = cells[col + (layout === "compact" ? 3 : 4)];
+					if (layout === "theme-offset") destination.style.marginInlineStart = "2px";
+					const start = source.getBoundingClientRect();
+					if (layout === "compact" && cells[1].getBoundingClientRect().left - start.left >= 40)
+						throw new Error("Fixture did not create distinct compact columns");
+					if (layout.startsWith("wide") && start.width < 2 * cells[1 - col].getBoundingClientRect().width)
+						throw new Error("Fixture did not create unequal rendered columns");
+					const point = (type: string, x: number, y: number) =>
+						new PointerEvent(type, {
+							bubbles: true,
+							cancelable: true,
+							clientX: x,
+							clientY: y,
+							button: 0,
+							pointerId: 1,
+						});
+					grip.dispatchEvent(point("pointerdown", start.left + 10, start.top + 10));
+					window.dispatchEvent(point("pointermove", start.left + 30, start.top + 40));
+					const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+					// Near the inner edge of a wide column, the other column's center is closer.
+					for (let tries = 0; tries < 90; tries++) {
+						await frame();
+						const bounds = destination.getBoundingClientRect();
+						const x = layout === "wide-left" ? bounds.right - 20 : bounds.left + 20;
+						const y = bounds.bottom + 2;
+						window.dispatchEvent(point("pointermove", x, y));
+						await frame();
+						const marker = document.querySelector<HTMLElement>("body > .mica-drop-indicator");
+						if (!marker?.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+						const bar = marker.getBoundingClientRect();
+						const fresh = destination.getBoundingClientRect();
+						if (
+							x < bar.left ||
+							x > bar.right ||
+							bar.right > fresh.right + 1 ||
+							Math.abs(bar.top - fresh.bottom) > 6 ||
+							Math.abs(y - fresh.bottom - 2) > 1
+						)
+							continue;
+						window.dispatchEvent(point("pointerup", x, y));
+						return;
+					}
+					window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+					throw new Error(
+						"No insertion marker under the pointer at the end of the intended column: " + layout,
+					);
+				},
+				root,
+				placement,
+			);
+			const expected = placement === "wide-right" ? "adcfeb" : placement === "compact" ? "dbcaef" : "cbedaf";
+			await browser.waitUntil(
+				async () => {
+					const doc = await docContains("");
+					return [...doc.matchAll(/:::cell\n(\w)\n/g)].map((m) => m[1]).join("") === expected;
+				},
+				{ timeout: 8000, timeoutMsg: "Expected column-only flow order " + expected },
+			);
 		});
-		await browser.waitUntil(
-			async () => {
-				const doc = await docContains("");
-				const order = [...doc.matchAll(/:::cell\n(\w)\n/g)].map((m) => m[1]).join("");
-				return order === "cbedaf";
-			},
-			{ timeout: 8000, timeoutMsg: "expected flow order c,b,e,d,a,f after the column bubble" },
-		);
-	});
+	}
 
 	it("a region dropped below a friendly tabs group stays at root (group directivized)", async function () {
-		await seedAndOpen(
-			"FriendlyGlue.md",
-			"Intro.\n\n```mica id=fg-1\ntab: One\n> [!note] Mover\n\nkeeper prose\n```\n",
-		);
-		await waitForSelector(".mica-lp .mica-region", 2);
-		await browser.executeObsidian(async ({ app, obsidian }) => {
-			const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
-			if (!view) throw new Error("the active Markdown view is unavailable");
-			const root = view.containerEl;
-			const region = Array.from(root.querySelectorAll(".mica-lp .mica-region")).find((r) =>
-				r.textContent?.includes("Mover"),
-			) as HTMLElement;
-			const grip = region.querySelector(".mica-region-grip") as HTMLElement;
-			const wrap = root.querySelector(".mica-lp .mica-tabs") as HTMLElement;
-			const rr = region.getBoundingClientRect();
-			const opts = (x: number, y: number): PointerEventInit => ({
-				bubbles: true,
-				cancelable: true,
-				clientX: x,
-				clientY: y,
-				button: 0,
-				pointerId: 1,
-			});
-			grip.dispatchEvent(new PointerEvent("pointerdown", opts(rr.right - 10, rr.top + 6)));
-			window.dispatchEvent(new PointerEvent("pointermove", opts(rr.right - 30, rr.top + 20)));
-			await new Promise((r) => setTimeout(r, 30));
-			let drop: { x: number; y: number } | null = null;
-			for (const offset of [6, 4, 8]) {
-				const rw = wrap.getBoundingClientRect();
-				const candidate = { x: rw.left + 40, y: rw.bottom + offset };
-				window.dispatchEvent(new PointerEvent("pointermove", opts(candidate.x, candidate.y)));
-				await new Promise((r) => setTimeout(r, 40));
-				const indicator = document.querySelector<HTMLElement>(".mica-drop-indicator");
-				if (indicator && getComputedStyle(indicator).display !== "none") {
-					drop = candidate;
-					break;
-				}
-			}
-			if (!drop) {
-				window.dispatchEvent(new PointerEvent("pointercancel", opts(rr.left, rr.top)));
-				throw new Error("the root drop indicator never appeared");
-			}
-			window.dispatchEvent(new PointerEvent("pointerup", opts(drop.x, drop.y)));
+		await moveFirstCallout({
+			file: "FriendlyGlue.md",
+			sourceId: "fg-1",
+			target: "below-group",
+			before: "Intro.\n\n```mica id=fg-1\ntab: One\n> [!note] Mover\n\nkeeper prose\n```\n",
+			after: "Intro.\n\n```mica id=fg-1\n:::tabs\n:::tab One\nkeeper prose\n:::\n:::\n> [!note] Mover\n```\n",
 		});
-		await browser.waitUntil(
-			async () => {
-				const v = await docContains("");
-				// The group must be directivized and the callout must sit at ROOT
-				// (after the closing :::), not inside the last tab.
-				const close = v.lastIndexOf(":::");
-				const mover = v.indexOf("[!note] Mover");
-				return v.includes(":::tabs") && mover > 0 && close > 0 && mover > close;
-			},
-			{ timeout: 8000, timeoutMsg: "the region glued into the friendly group instead of staying at root" },
-		);
 	});
 
 	it("a sole-region cell's content drags OUT into a sibling cell", async function () {
@@ -520,94 +681,23 @@ describe("round 10: sole-item safety + cross-block moves", function () {
 	});
 
 	it("a callout drags into ANOTHER mica block entirely", async function () {
-		await seedAndOpen(
-			"CrossBlock.md",
-			"First block:\n\n```mica id=xb-1\ntab: Src\n> [!tip] Traveler\n\nstays here\n```\n\nSecond block:\n\n```mica id=xb-2\ntab: Dst\ndestination prose\n```\n",
-		);
-		await browser.waitUntil(
-			() => browser.executeObsidian(() => document.querySelectorAll(".mica-lp").length >= 2),
-			{ timeout: 8000, timeoutMsg: "both blocks never rendered" },
-		);
-		await browser.executeObsidian(async () => {
-			const region = Array.from(document.querySelectorAll(".mica-lp .mica-region")).find((r) =>
-				r.textContent?.includes("Traveler"),
-			) as HTMLElement;
-			const grip = region.querySelector(".mica-region-grip") as HTMLElement;
-			const dstRegion = Array.from(document.querySelectorAll(".mica-lp .mica-region")).find((r) =>
-				r.textContent?.includes("destination prose"),
-			) as HTMLElement;
-			const rr = region.getBoundingClientRect();
-			const rd = dstRegion.getBoundingClientRect();
-			const opts = (x: number, y: number): PointerEventInit => ({
-				bubbles: true,
-				cancelable: true,
-				clientX: x,
-				clientY: y,
-				button: 0,
-				pointerId: 1,
-			});
-			grip.dispatchEvent(new PointerEvent("pointerdown", opts(rr.right - 10, rr.top + 6)));
-			window.dispatchEvent(new PointerEvent("pointermove", opts(rr.right - 30, rr.top + 20)));
-			await new Promise((r) => setTimeout(r, 30));
-			window.dispatchEvent(new PointerEvent("pointermove", opts(rd.left + 40, rd.top - 2)));
-			await new Promise((r) => setTimeout(r, 30));
-			window.dispatchEvent(new PointerEvent("pointerup", opts(rd.left + 40, rd.top - 2)));
+		await moveFirstCallout({
+			file: "CrossBlock.md",
+			sourceId: "xb-1",
+			target: { prependIn: "xb-2" },
+			before: "First block:\n\n```mica id=xb-1\ntab: Src\n> [!tip] Traveler\n\nstays here\n```\n\nSecond block:\n\n```mica id=xb-2\ntab: Dst\ndestination prose\n```\n",
+			after: "First block:\n\n```mica id=xb-1\ntab: Src\nstays here\n```\n\nSecond block:\n\n```mica id=xb-2\ntab: Dst\n> [!tip] Traveler\n\ndestination prose\n```\n",
 		});
-		await browser.waitUntil(
-			async () => {
-				const v = await docContains("");
-				const b2 = v.indexOf("id=xb-2");
-				const traveler = v.indexOf("[!tip] Traveler");
-				// Landed inside block 2, gone from block 1, block 1 keeps its prose.
-				return traveler > b2 && v.indexOf("stays here") < b2 && v.lastIndexOf("[!tip] Traveler") === traveler;
-			},
-			{ timeout: 8000, timeoutMsg: "the callout never crossed into the second block" },
-		);
 	});
 
 	it("a callout crosses upward into an earlier block in one ordered transaction", async function () {
-		await seedAndOpen(
-			"CrossBlockUp.md",
-			"Destination:\n\n```mica id=xbu-1\ntab: Dst\nupper destination\n```\n\nSource:\n\n```mica id=xbu-2\ntab: Src\n> [!tip] Upward traveler\n\nsource stays\n```\n",
-		);
-		await browser.waitUntil(
-			() => browser.executeObsidian(() => document.querySelectorAll(".mica-lp").length >= 2),
-			{ timeout: 8000, timeoutMsg: "both blocks never rendered" },
-		);
-		await browser.executeObsidian(async () => {
-			const region = Array.from(document.querySelectorAll(".mica-lp .mica-region")).find((r) =>
-				r.textContent?.includes("Upward traveler"),
-			) as HTMLElement;
-			const target = Array.from(document.querySelectorAll(".mica-lp .mica-region")).find((r) =>
-				r.textContent?.includes("upper destination"),
-			) as HTMLElement;
-			const grip = region.querySelector(".mica-region-grip") as HTMLElement;
-			const rr = region.getBoundingClientRect();
-			const rt = target.getBoundingClientRect();
-			const opts = (x: number, y: number): PointerEventInit => ({
-				bubbles: true,
-				cancelable: true,
-				clientX: x,
-				clientY: y,
-				button: 0,
-				pointerId: 1,
-			});
-			grip.dispatchEvent(new PointerEvent("pointerdown", opts(rr.right - 10, rr.top + 6)));
-			window.dispatchEvent(new PointerEvent("pointermove", opts(rr.right - 30, rr.top + 20)));
-			await new Promise((resolve) => setTimeout(resolve, 30));
-			window.dispatchEvent(new PointerEvent("pointermove", opts(rt.left + 40, rt.top - 2)));
-			await new Promise((resolve) => setTimeout(resolve, 30));
-			window.dispatchEvent(new PointerEvent("pointerup", opts(rt.left + 40, rt.top - 2)));
+		await moveFirstCallout({
+			file: "CrossBlockUp.md",
+			sourceId: "xbu-2",
+			target: { prependIn: "xbu-1" },
+			before: "Destination:\n\n```mica id=xbu-1\ntab: Dst\nupper destination\n```\n\nSource:\n\n```mica id=xbu-2\ntab: Src\n> [!tip] Upward traveler\n\nsource stays\n```\n",
+			after: "Destination:\n\n```mica id=xbu-1\ntab: Dst\n> [!tip] Upward traveler\n\nupper destination\n```\n\nSource:\n\n```mica id=xbu-2\ntab: Src\nsource stays\n```\n",
 		});
-		await browser.waitUntil(
-			async () => {
-				const value = await docContains("");
-				const source = value.indexOf("id=xbu-2");
-				const traveler = value.indexOf("[!tip] Upward traveler");
-				return traveler > 0 && traveler < source && value.lastIndexOf("[!tip] Upward traveler") === traveler;
-			},
-			{ timeout: 8000, timeoutMsg: "upward cross-block move did not commit exactly once" },
-		);
 	});
 
 	it("ID-less blocks expose no cross-block drop target", async function () {

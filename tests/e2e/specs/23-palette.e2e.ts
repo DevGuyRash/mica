@@ -1,5 +1,6 @@
 import { $, browser, expect } from "@wdio/globals";
-import { seedAndOpenNote } from "../helpers";
+import { obsidianPage } from "wdio-obsidian-service";
+import { seedAndOpenNote, withMicaSettingsWindow } from "../helpers";
 
 const fixture = () =>
 	[
@@ -25,40 +26,13 @@ const fixture = () =>
 		"```",
 	].join("\n");
 
-type SettingsHost = {
-	setting: { open(): void; openTabById(id: string): void; close(): void; activeTab?: { containerEl: HTMLElement } };
-};
 const card = (id: string) => $(".mica-theme-gallery .mica-theme-card.mica-theme-" + id);
 
-// Some Obsidian versions render Settings in the editor window. Other versions
-// have a dedicated one. Scope interaction to the window that owns Mica.
 async function withGallery(check: () => Promise<void>): Promise<void> {
-	const original = await browser.getWindowHandle();
-	const existing = new Set(await browser.getWindowHandles());
-	await browser.executeObsidian(({ app }) => {
-		const settings = (app as unknown as SettingsHost).setting;
-		settings.open();
-		settings.openTabById("mica");
-	});
-	try {
-		await browser.waitUntil(
-			() =>
-				browser.executeObsidian(
-					({ app }) =>
-						!!(app as unknown as SettingsHost).setting.activeTab?.containerEl.querySelector(
-							".mica-theme-gallery",
-						),
-				),
-			{ timeoutMsg: "Native Mica Settings did not render its theme controls" },
-		);
-		const owner = (await browser.getWindowHandles()).find((handle) => !existing.has(handle));
-		if (owner) await browser.switchToWindow(owner);
+	await withMicaSettingsWindow(".mica-theme-gallery", async () => {
 		await browser.execute(() => document.querySelector(".mica-theme-gallery")!.scrollIntoView({ block: "center" }));
 		await check();
-	} finally {
-		if ((await browser.getWindowHandle()) !== original) await browser.switchToWindow(original);
-		await browser.executeObsidian(({ app }) => (app as unknown as SettingsHost).setting.close());
-	}
+	});
 }
 
 function state() {
@@ -110,6 +84,7 @@ async function toggleMode() {
 // intact. In particular the second click must cross the persistence boundary.
 type TestSettings = {
 	theme: string;
+	density: "comfortable" | "compact";
 	hiddenSectionActions: string[];
 	toolbarLayout: string[];
 	customTools: { id: string }[];
@@ -118,9 +93,97 @@ type TestPlugin = {
 	releaseTestWrite?: () => void;
 	saveData(data: unknown): Promise<void>;
 	loadData(): Promise<TestSettings | null>;
+	applyStyleVars(): void;
 	settings: TestSettings;
 };
-type TestApp = { plugins: { getPlugin(id: string): TestPlugin } };
+type TestApp = {
+	plugins: { getPlugin(id: string): TestPlugin };
+	setting: { activeTab: { containerEl: HTMLElement } };
+	settingsTestGate?: { started: boolean; release(): void };
+	testRetiredSettings?: { afterUnload: boolean; lateEffects: number; oldChoice: HTMLButtonElement };
+	testProjectionWrites?: { count: number; restore: () => void };
+};
+
+/** Hold the first actual persistence request before it can change disk. An
+ * implementation that starts a second write early will still reach disk. */
+async function holdSettingsWrite(reject = false) {
+	await browser.executeObsidian(({ app }, fail) => {
+		const host = app as unknown as TestApp;
+		const plugin = host.plugins.getPlugin("mica");
+		const save = plugin.saveData;
+		let finish!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			finish = resolve;
+		});
+		const state = {
+			started: false,
+			release: () => {
+				plugin.saveData = save;
+				finish();
+			},
+		};
+		host.settingsTestGate = state;
+		plugin.saveData = async (data) => {
+			if (state.started) return save.call(plugin, data);
+			state.started = true;
+			await gate;
+			if (fail) throw new Error("Test write failed");
+			await save.call(plugin, data);
+		};
+	}, reject);
+}
+
+async function inSettingsTestMain<T>(main: string | undefined, run: () => Promise<T>): Promise<T> {
+	const owner = await browser.getWindowHandle();
+	if (!main || owner === main) return run();
+	await browser.switchToWindow(main);
+	try {
+		return await run();
+	} finally {
+		await browser.switchToWindow(owner);
+	}
+}
+
+async function releaseSettingsWrite(main?: string) {
+	await inSettingsTestMain(main, () =>
+		browser.executeObsidian(({ app }) => {
+			const host = app as unknown as TestApp;
+			host.settingsTestGate?.release();
+			delete host.settingsTestGate;
+		}),
+	);
+}
+
+async function chooseDensity(main: string, density: TestSettings["density"]) {
+	await inSettingsTestMain(main, () =>
+		browser.executeObsidian(({ app }, target) => {
+			const tab = (app as unknown as TestApp).setting.activeTab.containerEl;
+			const label = Array.from(tab.querySelectorAll(".setting-item-name")).find(
+				(el) => el.textContent === "Density",
+			);
+			const select = label?.closest(".setting-item")?.querySelector("select");
+			if (!select || select.value === target) throw new Error("Expected a different native Density choice");
+			select.value = target;
+			select.dispatchEvent(new select.ownerDocument.defaultView!.Event("change", { bubbles: true }));
+		}, density),
+	);
+}
+
+async function waitForHeldSettingsWrite(main?: string) {
+	await inSettingsTestMain(main, () =>
+		browser.waitUntil(
+			() => browser.executeObsidian(({ app }) => (app as unknown as TestApp).settingsTestGate?.started === true),
+			{ timeoutMsg: "The first preference did not enter the real save boundary" },
+		),
+	);
+}
+
+async function reloadMica() {
+	await obsidianPage.disablePlugin("mica");
+	await obsidianPage.enablePlugin("mica");
+	await browser.waitUntil(() => browser.executeObsidian(() => Boolean(window.mica)));
+}
+
 async function rejectNextWrite() {
 	await browser.executeObsidian(({ app }) => {
 		const plugin = (app as unknown as TestApp).plugins.getPlugin("mica");
@@ -137,6 +200,10 @@ async function preferences() {
 		const saved = await plugin.loadData();
 		return {
 			theme: plugin.settings.theme,
+			density: plugin.settings.density,
+			toolbar: plugin.settings.toolbarLayout,
+			savedDensity: saved?.density,
+			savedToolbar: saved?.toolbarLayout,
 			hidden: plugin.settings.hiddenSectionActions,
 			savedTheme: saved?.theme,
 			savedHidden: saved?.hiddenSectionActions,
@@ -144,6 +211,203 @@ async function preferences() {
 	});
 }
 describe("Mica appearance", function () {
+	it("removes an existing separator as the first edit after loading", async function () {
+		const editor = ".mica-toolbar-action-editor";
+		const chosen = editor + ' [aria-label="Your toolbar (in order)"]';
+		const labels = () =>
+			browser.execute(
+				(q) => [...document.querySelectorAll(q + " .mica-ribbon-item")].map((item) => item.textContent?.trim()),
+				chosen,
+			);
+		await reloadMica();
+		const original = (await preferences()).toolbar;
+		const separator = original.indexOf("|");
+		expect(separator).toBeGreaterThan(0);
+		const expected = original.filter((_, index) => index !== separator);
+		try {
+			await withGallery(async () => {
+				const initial = await labels();
+				expect(initial[separator]).toBe("Separator");
+				await $(chosen).$("button=Separator").click();
+				await $(editor + ' button[aria-label="Remove selected"]').click();
+				expect(await labels()).toEqual(initial.filter((_, index) => index !== separator));
+			});
+			await browser.waitUntil(async () => (await preferences()).savedToolbar?.length === expected.length, {
+				timeoutMsg: "The fresh toolbar did not persist the selected separator removal",
+			});
+			expect((await preferences()).savedToolbar).toEqual(expected);
+			await reloadMica();
+			expect((await preferences()).toolbar).toEqual(expected);
+		} finally {
+			await withGallery(async () => {
+				await $(editor + ' button[aria-label="Reset to the default layout"]').click();
+			});
+			await browser.waitUntil(async () => (await preferences()).savedToolbar?.length === original.length);
+			expect((await preferences()).savedToolbar).toEqual(original);
+		}
+	});
+
+	it("does not persist rejected Paper through an independent Density write", async function () {
+		const main = await browser.getWindowHandle();
+		const initial = await preferences();
+		const next = initial.density === "comfortable" ? "compact" : "comfortable";
+		await holdSettingsWrite(true);
+		try {
+			await withGallery(async () => {
+				await card("paper").click();
+				await chooseDensity(main, next);
+			});
+			await waitForHeldSettingsWrite();
+			expect((await preferences()).density).toBe(next);
+		} finally {
+			await releaseSettingsWrite();
+		}
+		await browser.waitUntil(async () => (await preferences()).savedDensity === next);
+		await reloadMica();
+		const result = await preferences();
+		expect(result.theme).toBe(initial.theme);
+		expect(result.savedTheme).toBe(initial.theme);
+		expect(result.density).toBe(next);
+		await withGallery(() => chooseDensity(main, initial.density));
+		await browser.waitUntil(async () => (await preferences()).savedDensity === initial.density);
+	});
+
+	it("drains actual replaced instances and fences their still-queued Settings effects", async function () {
+		const main = await browser.getWindowHandle();
+		const initial = await preferences();
+		const next = initial.density === "comfortable" ? "compact" : "comfortable";
+		await holdSettingsWrite();
+		try {
+			await withGallery(async () => {
+				await card("graphite").click();
+				await waitForHeldSettingsWrite(main);
+				await card("paper").click();
+				await chooseDensity(main, next);
+				await inSettingsTestMain(main, () =>
+					browser.executeObsidian(({ app }) => {
+						const host = app as unknown as TestApp;
+						const plugin = host.plugins.getPlugin("mica");
+						const oldChoice = host.setting.activeTab.containerEl.querySelector<HTMLButtonElement>(
+							".mica-theme-card.mica-theme-slate",
+						);
+						if (!oldChoice) throw new Error("Missing real Settings control");
+						const state = { afterUnload: false, lateEffects: 0, oldChoice };
+						host.testRetiredSettings = state;
+						const applyStyle = plugin.applyStyleVars;
+						plugin.applyStyleVars = () => {
+							if (state.afterUnload) state.lateEffects += 1;
+							applyStyle.call(plugin);
+						};
+					}),
+				);
+			});
+			const pending = await preferences();
+			expect(pending.density).toBe(next);
+			expect(pending.savedDensity).toBe(initial.savedDensity);
+			expect(pending.savedTheme).toBe(initial.savedTheme);
+			await obsidianPage.disablePlugin("mica");
+			await browser.executeObsidian(({ app }) => {
+				const state = (app as unknown as TestApp).testRetiredSettings!;
+				state.afterUnload = true;
+				// An onClick already held by the retired host window can still
+				// arrive. Use the actual Settings button, not a plugin-method stub.
+				state.oldChoice.click();
+			});
+			await obsidianPage.enablePlugin("mica");
+			expect(await browser.executeObsidian(() => Boolean(window.mica))).toBe(false);
+		} finally {
+			await releaseSettingsWrite();
+		}
+		await browser.waitUntil(() => browser.executeObsidian(() => Boolean(window.mica)));
+		expect(
+			await browser.executeObsidian(({ app }) => {
+				const host = app as unknown as TestApp;
+				const count = host.testRetiredSettings?.lateEffects;
+				delete host.testRetiredSettings;
+				return count;
+			}),
+		).toBe(0);
+		const restarted = await preferences();
+		expect(restarted.theme).toBe("paper");
+		expect(restarted.savedTheme).toBe("paper");
+		expect(restarted.density).toBe(next);
+		expect(restarted.savedDensity).toBe(next);
+		await withGallery(async () => {
+			await card(initial.theme).click();
+			await chooseDensity(main, initial.density);
+		});
+		await browser.waitUntil(async () => {
+			const saved = await preferences();
+			return saved.savedTheme === initial.theme && saved.savedDensity === initial.density;
+		});
+	});
+
+	it("keeps one separator when the first of two Add clicks fails", async function () {
+		const editor = ".mica-toolbar-action-editor";
+		const main = await browser.getWindowHandle();
+		const original = (await preferences()).toolbar;
+		const expected = [...original, "|"];
+		const visibleSeparators = () =>
+			browser.execute(
+				(q) =>
+					Array.from(document.querySelectorAll(q + " .mica-ribbon-pane:last-child .mica-ribbon-item")).filter(
+						(row) => row.textContent?.trim() === "Separator",
+					).length,
+				editor,
+			);
+		await holdSettingsWrite(true);
+		try {
+			await withGallery(async () => {
+				await $(editor + " .mica-ribbon-pane:first-child .mica-ribbon-item").click();
+				const add = $(editor + ' button[aria-label="Add selected"]');
+				await add.click();
+				await waitForHeldSettingsWrite(main);
+				await add.click();
+				expect(await visibleSeparators()).toBe(expected.filter((id) => id === "|").length + 1);
+				await releaseSettingsWrite(main);
+				await browser.waitUntil(
+					async () => (await visibleSeparators()) === expected.filter((id) => id === "|").length,
+					{ timeoutMsg: "The still-mounted toolbar composer kept the rejected separator" },
+				);
+			});
+			await browser.waitUntil(async () => (await preferences()).savedToolbar?.length === expected.length, {
+				timeoutMsg: "The accepted Add must not include the rejected separator",
+			});
+			expect((await preferences()).savedToolbar).toEqual(expected);
+			await reloadMica();
+			expect((await preferences()).toolbar).toEqual(expected);
+		} finally {
+			await releaseSettingsWrite();
+			await withGallery(async () => {
+				await $(editor + ' button[aria-label="Reset to the default layout"]').click();
+			});
+		}
+	});
+	it("does not redirect removal of a rejected separator to any accepted separator", async function () {
+		const editor = ".mica-toolbar-action-editor";
+		const main = await browser.getWindowHandle();
+		const original = (await preferences()).toolbar;
+		expect(original.filter((id) => id === "|").length).toBeGreaterThan(1);
+		await holdSettingsWrite(true);
+		try {
+			await withGallery(async () => {
+				await $(editor + " .mica-ribbon-pane:first-child .mica-ribbon-item").click();
+				await $(editor + ' button[aria-label="Add selected"]').click();
+				await waitForHeldSettingsWrite(main);
+				const last = $(editor + " .mica-ribbon-pane:last-child .mica-ribbon-item:last-child");
+				expect(await last.getText()).toBe("Separator");
+				await last.click();
+				await $(editor + ' button[aria-label="Remove selected"]').click();
+				await releaseSettingsWrite(main);
+			});
+			await reloadMica();
+			expect((await preferences()).toolbar).toEqual(original);
+			expect((await preferences()).savedToolbar).toEqual(original);
+		} finally {
+			await releaseSettingsWrite();
+		}
+	});
+
 	it("previews each palette in native Settings and switches without rewriting the note or host", async function () {
 		const source = fixture();
 		await seedAndOpenNote("Palettes.md", source, { mode: "live", overwriteExisting: true });
@@ -389,6 +653,23 @@ describe("Mica appearance", function () {
 			await rejectNextWrite();
 			await withGallery(removeButton);
 			expect(await read()).toEqual(actual);
+			const initialDensity = (await preferences()).density;
+			const otherDensity = initialDensity === "comfortable" ? "compact" : "comfortable";
+			await holdSettingsWrite(true);
+			try {
+				await withGallery(async () => {
+					await removeButton();
+					await chooseDensity(main, otherDensity);
+				});
+				await waitForHeldSettingsWrite();
+			} finally {
+				await releaseSettingsWrite();
+			}
+			await browser.waitUntil(async () => (await preferences()).savedDensity === otherDensity);
+			await reloadMica();
+			expect(await read()).toEqual(actual);
+			await withGallery(() => chooseDensity(main, initialDensity));
+			await browser.waitUntil(async () => (await preferences()).savedDensity === initialDensity);
 			await holdWrite();
 			await withGallery(async () => {
 				await removeButton();
@@ -454,5 +735,223 @@ describe("Mica appearance", function () {
 			await action(toolbar, "Reset to the default layout").click();
 			expect(await labels(toolbar)).toEqual(original);
 		});
+	});
+});
+
+async function mountedDensity() {
+	await browser.execute(() => {
+		const name = [...document.querySelectorAll(".setting-item-name")].find(
+			(item) => item.textContent === "Density",
+		);
+		const control = name?.closest(".setting-item")?.querySelector("select");
+		if (!control) throw new Error("No native Density select in the Mica Settings window");
+		control.dataset.micaDensityProbe = "selected";
+	});
+	return $('select[data-mica-density-probe="selected"]');
+}
+
+describe("Mica mounted rollback diagnostics", function () {
+	it("restores the mounted Density label on rejection, then permits the same choice", async function () {
+		const main = await browser.getWindowHandle();
+		const initial = await preferences();
+		const target = initial.density === "comfortable" ? "compact" : "comfortable";
+		await browser.executeObsidian(({ app }) => {
+			const host = app as unknown as TestApp;
+			const plugin = host.plugins.getPlugin("mica");
+			const save = plugin.saveData;
+			const probe = { count: 0, restore: () => (plugin.saveData = save) };
+			host.testProjectionWrites = probe;
+			plugin.saveData = (data) => {
+				probe.count += 1;
+				return save.call(plugin, data);
+			};
+		});
+		await holdSettingsWrite(true);
+		try {
+			await withGallery(async () => {
+				await browser.execute(() => {
+					const name = [...document.querySelectorAll(".setting-item-name")].find(
+						(item) => item.textContent === "Storage folder",
+					);
+					const draft = name?.closest(".setting-item")?.querySelector("input");
+					if (!draft) throw new Error("No Storage draft control");
+					draft.dataset.micaDraftProbe = "active";
+				});
+				const draft = $('input[data-mica-draft-probe="active"]');
+				await draft.setValue("unsubmitted-storage-draft");
+				const control = await mountedDensity();
+				expect(await control.getValue()).toBe(initial.density);
+				await control.selectByAttribute("value", target);
+				await waitForHeldSettingsWrite(main);
+				expect(await control.getValue()).toBe(target);
+				expect((await inSettingsTestMain(main, preferences)).density).toBe(target);
+				await browser.execute(() => document.querySelector<HTMLElement>("[data-mica-density-probe]")!.focus());
+				await releaseSettingsWrite(main);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).density === initial.density),
+				);
+				expect((await inSettingsTestMain(main, preferences)).savedDensity).toBe(initial.savedDensity);
+				expect(await control.getValue()).toBe(initial.density);
+				expect(await draft.getValue()).toBe("unsubmitted-storage-draft");
+				expect(await control.isFocused()).toBe(true);
+				const writes = () =>
+					inSettingsTestMain(main, () =>
+						browser.executeObsidian(({ app }) => (app as unknown as TestApp).testProjectionWrites!.count),
+					);
+				expect(await writes()).toBe(0);
+				await control.selectByAttribute("value", target);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).savedDensity === target),
+				);
+				expect(await control.getValue()).toBe(target);
+				expect(await writes()).toBe(1);
+				await control.selectByAttribute("value", initial.density);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).savedDensity === initial.density),
+				);
+			});
+		} finally {
+			await releaseSettingsWrite();
+			await browser.executeObsidian(({ app }) => {
+				const host = app as unknown as TestApp;
+				host.testProjectionWrites?.restore();
+				delete host.testProjectionWrites;
+			});
+		}
+	});
+
+	it("reconciles a newly mounted gallery when its pending Paper selection is rejected", async function () {
+		const main = await browser.getWindowHandle();
+		const initial = await preferences();
+		const target = initial.theme === "paper" ? "graphite" : "paper";
+		await holdSettingsWrite(true);
+		try {
+			await withGallery(async () => {
+				await browser.execute(() => {
+					document.querySelector<HTMLElement>(".mica-theme-gallery")!.dataset.micaGalleryProbe = "retired";
+				});
+				await card(target).click();
+				await waitForHeldSettingsWrite(main);
+			});
+			await withGallery(async () => {
+				if (
+					await browser.execute(() => Boolean(document.querySelector('[data-mica-gallery-probe="retired"]')))
+				) {
+					await inSettingsTestMain(main, () =>
+						browser.executeObsidian(({ app }) => {
+							(
+								app as unknown as { setting: { activeTab: { update(): void } } }
+							).setting.activeTab.update();
+						}),
+					);
+				}
+				await browser.waitUntil(
+					() =>
+						browser.execute(
+							() =>
+								Boolean(document.querySelector(".mica-theme-gallery")) &&
+								!document.querySelector('.mica-theme-gallery[data-mica-gallery-probe="retired"]'),
+						),
+					{ timeoutMsg: "Obsidian did not mount a fresh Settings gallery" },
+				);
+				expect(await card(target).getAttribute("aria-pressed")).toBe("true");
+				await releaseSettingsWrite(main);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).theme === initial.theme),
+				);
+				expect((await inSettingsTestMain(main, preferences)).savedTheme).toBe(initial.savedTheme);
+				expect(await card(initial.theme).getAttribute("aria-pressed")).toBe("true");
+			});
+		} finally {
+			await releaseSettingsWrite();
+		}
+	});
+
+	it("keeps the actual mounted Density selection after the write is accepted", async function () {
+		const main = await browser.getWindowHandle();
+		const initial = await preferences();
+		const target = initial.density === "comfortable" ? "compact" : "comfortable";
+		await holdSettingsWrite();
+		try {
+			await withGallery(async () => {
+				const control = await mountedDensity();
+				await control.selectByAttribute("value", target);
+				await waitForHeldSettingsWrite(main);
+				expect(await control.getValue()).toBe(target);
+				await releaseSettingsWrite(main);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).savedDensity === target),
+				);
+				expect(await control.getValue()).toBe(target);
+				await control.selectByAttribute("value", initial.density);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).savedDensity === initial.density),
+				);
+			});
+		} finally {
+			await releaseSettingsWrite();
+		}
+	});
+});
+describe("Mica remounted composer rollback diagnostic", function () {
+	it("reconciles a freshly mounted composer after its pending separator is rejected", async function () {
+		const main = await browser.getWindowHandle();
+		const editor = ".mica-toolbar-action-editor";
+		const initial = await preferences();
+		const count = initial.toolbar.filter((id) => id === "|").length;
+		const visible = () =>
+			browser.execute(
+				(selector) =>
+					Array.from(
+						document.querySelectorAll(selector + " .mica-ribbon-pane:last-child .mica-ribbon-item"),
+					).filter((row) => row.textContent?.trim() === "Separator").length,
+				editor,
+			);
+		await holdSettingsWrite(true);
+		try {
+			await withGallery(async () => {
+				await browser.execute((selector) => {
+					document.querySelector<HTMLElement>(selector)!.dataset.micaComposerProbe = "retired";
+				}, editor);
+				await $(editor + " .mica-ribbon-pane:first-child .mica-ribbon-item").click();
+				await $(editor + ' button[aria-label="Add selected"]').click();
+				await waitForHeldSettingsWrite(main);
+				expect(await visible()).toBe(count + 1);
+			});
+			await withGallery(async () => {
+				if (
+					await browser.execute(() => Boolean(document.querySelector('[data-mica-composer-probe="retired"]')))
+				) {
+					await inSettingsTestMain(main, () =>
+						browser.executeObsidian(({ app }) => {
+							(
+								app as unknown as { setting: { activeTab: { update(): void } } }
+							).setting.activeTab.update();
+						}),
+					);
+				}
+				await browser.waitUntil(
+					() =>
+						browser.execute(
+							(selector) =>
+								Boolean(document.querySelector(selector)) &&
+								!document.querySelector('[data-mica-composer-probe="retired"]'),
+							editor,
+						),
+					{ timeoutMsg: "Obsidian did not mount a fresh toolbar composer" },
+				);
+				expect(await visible()).toBe(count + 1);
+				await releaseSettingsWrite(main);
+				await inSettingsTestMain(main, () =>
+					browser.waitUntil(async () => (await preferences()).toolbar.length === initial.toolbar.length),
+				);
+				const rollback = await inSettingsTestMain(main, preferences);
+				expect(rollback.toolbar).toEqual(initial.toolbar);
+				expect(rollback.savedToolbar).toEqual(initial.savedToolbar);
+				expect(await visible()).toBe(count);
+			});
+		} finally {
+			await releaseSettingsWrite();
+		}
 	});
 });

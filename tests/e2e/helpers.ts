@@ -2,6 +2,57 @@ import { browser } from "@wdio/globals";
 
 export type NoteViewMode = "preview" | "live";
 
+type SettingsHost = {
+	setting: { open(): void; openTabById(id: string): void; close(): void; activeTab?: { containerEl: HTMLElement } };
+};
+
+/** Drive real controls in the window that owns the plugin's Settings tab. */
+export async function withMicaSettingsWindow(hook: string, check: () => Promise<void>): Promise<void> {
+	const original = await browser.getWindowHandle();
+	const existing = new Set(await browser.getWindowHandles());
+	try {
+		await browser.executeObsidian(({ app }) => {
+			const settings = (app as unknown as SettingsHost).setting;
+			settings.open();
+			settings.openTabById("mica");
+		});
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					({ app }, selector) =>
+						!!(app as unknown as SettingsHost).setting.activeTab?.containerEl.querySelector(selector),
+					hook,
+				),
+			{ timeoutMsg: `Mica Settings did not render ${hook}` },
+		);
+		const sameWindow = await browser.executeObsidian(
+			({ app }) => (app as unknown as SettingsHost).setting.activeTab?.containerEl.ownerDocument === document,
+		);
+		if (!sameWindow) {
+			const owner = (await browser.getWindowHandles()).filter((handle) => !existing.has(handle));
+			if (owner.length !== 1) throw new Error("expected one dedicated Mica Settings window");
+			await browser.switchToWindow(owner[0]);
+		}
+		await check();
+	} finally {
+		if ((await browser.getWindowHandle()) !== original) await browser.switchToWindow(original);
+		await browser.executeObsidian(({ app }) => (app as unknown as SettingsHost).setting.close());
+	}
+}
+
+/** Exercise the host keyboard close path; its title-bar button is not always rendered. */
+export async function closeMicaVersionHistory({ allowAbsent = false }: { allowAbsent?: boolean } = {}): Promise<void> {
+	const count = () => browser.executeObsidian(() => document.querySelectorAll(".mica-versions-modal").length);
+	const open = await count();
+	if (open === 0 && allowAbsent) return;
+	if (open !== 1) throw new Error(`expected one Mica version history dialog before Escape, got ${open}`);
+	await browser.keys(["Escape"]);
+	await browser.waitUntil(async () => (await count()) === 0, {
+		timeout: 8000,
+		timeoutMsg: "Escape did not close Mica version history",
+	});
+}
+
 interface SeedAndOpenOptions {
 	mode?: NoteViewMode;
 	overwriteExisting?: boolean;

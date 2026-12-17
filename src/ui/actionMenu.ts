@@ -61,9 +61,7 @@ function openChildMenu(children: readonly ActionSpec[], event: MouseEvent | Keyb
 	return openActionMenuAt(children, event.target as HTMLElement | null);
 }
 
-/** Open a menu beside an element. Keyboard activations have no useful pointer
- * coordinate, and a direct strip button has no pointer position worth reusing
- * either — both want the menu anchored to the control that opened it. */
+/** Keyboard activations have no useful pointer coordinate. */
 export function openActionMenuAt(actions: readonly ActionSpec[], anchor: HTMLElement | null): Menu {
 	const menu = new Menu();
 	populateActionMenu(menu, actions);
@@ -79,15 +77,36 @@ export function showActionMenuAtEvent(event: MouseEvent, actions: readonly Actio
 	return menu;
 }
 
-/** Mount one accessible entity-actions trigger. Hover is additive: keyboard and
- * click remain available, while touch/coarse pointers always stay click-only. */
+/** Obsidian can load the native key scope after showing the menu.
+ * A strip menu is never reopened once dismissed, even if load is still queued. */
+class StripMenu extends Menu {
+	private dismissed = false;
+
+	override load(): void {
+		if (!this.dismissed) return super.load();
+	}
+
+	override hide(): this {
+		this.dismissed = true;
+		return super.hide();
+	}
+}
+
+/** One menu owner per strip. Direct groups and the ellipsis share dismissal
+ * and teardown, but only the ellipsis supports optional hover-open. */
 export function mountActionMenu(
 	parent: HTMLElement,
 	getActions: () => readonly ActionSpec[],
 	className = "mica-action-trigger",
 	label = "More actions",
 	app?: App,
-): { button: HTMLButtonElement; isOpen: () => boolean; close: () => void; destroy: () => void } {
+): {
+	button: HTMLButtonElement;
+	openGroup: (anchor: HTMLButtonElement, actions: readonly ActionSpec[]) => void;
+	isOpen: () => boolean;
+	close: () => void;
+	destroy: () => void;
+} {
 	const button = parent.createEl("button", {
 		cls: `clickable-icon ${className}`,
 		attr: {
@@ -101,70 +120,75 @@ export function mountActionMenu(
 	let openTimer = 0;
 	let leaveTimer = 0;
 	let menu: Menu | null = null;
-	let menuKeyOwner = false;
+	let trigger = button;
+	let keyWindow: Window | null = null;
 	let releaseKeyTimer = 0;
 	const menuScope = app ? new Scope() : null;
-	menuScope?.register([], "Escape", (event) => {
+	const onMenuKeydown = (event: KeyboardEvent): false | void => {
+		if (event.key !== "Escape" || !keyWindow) return;
 		event.preventDefault();
 		event.stopImmediatePropagation();
-		const current = menu;
-		current?.hide();
-		closeState(current ?? undefined);
-		button.focus();
+		close();
 		return false;
-	});
-	const onMenuKeydown = (event: KeyboardEvent): void => {
-		if (event.key !== "Escape" || !menuKeyOwner) return;
-		event.preventDefault();
-		event.stopImmediatePropagation();
-		const current = menu;
-		current?.hide();
-		closeState(current ?? undefined);
-		button.focus();
 	};
+	menuScope?.register([], "Escape", onMenuKeydown);
 	const releaseMenuKeys = (): void => {
-		if (!menuKeyOwner) return;
-		menuKeyOwner = false;
+		if (!keyWindow) return;
+		window.clearTimeout(releaseKeyTimer);
 		if (app && menuScope) app.keymap.popScope(menuScope);
-		window.removeEventListener("keydown", onMenuKeydown, true);
+		keyWindow.removeEventListener("keydown", onMenuKeydown, true);
+		keyWindow = null;
+		trigger = button;
 	};
 
-	const closeState = (expected?: Menu): void => {
+	const closeState = (expected: Menu): void => {
 		// A native mobile menu can finish its asynchronous onHide after a new
 		// menu has already opened from the same trigger. That stale callback must
 		// never clear or release the newer menu's state.
-		if (expected && menu && menu !== expected) return;
+		if (menu !== expected) return;
 		menu = null;
-		button.setAttribute("aria-expanded", "false");
-		button.removeClass("is-active");
+		trigger.setAttribute("aria-expanded", "false");
+		trigger.removeClass("is-active");
 		// Obsidian's native menu removes its own keymap scope during the Escape
 		// event. Keep Mica's owner scope through the rest of that dispatch so the
 		// same key cannot fall through and close the parent editor/modal.
-		window.clearTimeout(releaseKeyTimer);
 		releaseKeyTimer = window.setTimeout(releaseMenuKeys, 0);
 	};
-	const open = (event?: MouseEvent): void => {
+	const hide = (): void => {
+		const current = menu;
+		if (!current) return;
+		current.hide();
+		closeState(current);
+	};
+	const close = (): void => {
+		const anchor = trigger;
+		hide();
+		// A resize can pack a direct group away without detaching its button.
+		const target = anchor.isConnected && anchor.getClientRects().length ? anchor : button;
+		if (target.isConnected) target.focus({ preventScroll: true });
+	};
+	const open = (anchor: HTMLButtonElement, actions: readonly ActionSpec[], event?: MouseEvent): void => {
 		window.clearTimeout(openTimer);
 		window.clearTimeout(leaveTimer);
-		window.clearTimeout(releaseKeyTimer);
-		if (menu) return;
-		const actions = getActions();
-		if (!actions.length) return;
-		const current = new Menu();
-		menu = current;
+		if (!anchor.isConnected || !actions.length || (menu && trigger === anchor)) return;
+		hide();
+		releaseMenuKeys();
+		const current = new StripMenu();
 		populateActionMenu(current, actions);
+		menu = current;
+		trigger = anchor;
 		current.onHide(() => closeState(current));
-		menuKeyOwner = true;
+		keyWindow = anchor.win;
 		if (app && menuScope) app.keymap.pushScope(menuScope);
-		// Window capture runs before Obsidian's mobile menu/keymap handlers, which
-		// may otherwise consume Escape before it reaches the document.
-		window.addEventListener("keydown", onMenuKeydown, true);
-		button.setAttribute("aria-expanded", "true");
-		button.addClass("is-active");
+		// The menu can be visible before Obsidian handles its first Escape.
+		// Own just dismissal from open; navigation stays with the native menu.
+		keyWindow.addEventListener("keydown", onMenuKeydown, true);
+		anchor.setAttribute("aria-expanded", "true");
+		anchor.addClass("is-active");
 		if (event) current.showAtMouseEvent(event);
 		else {
-			const rect = button.getBoundingClientRect();
-			current.showAtPosition({ x: rect.right, y: rect.bottom });
+			const rect = anchor.getBoundingClientRect();
+			current.showAtPosition({ x: anchor === button ? rect.right : rect.left, y: rect.bottom }, anchor.doc);
 		}
 	};
 	const onClick = (event: MouseEvent): void => {
@@ -172,13 +196,14 @@ export function mountActionMenu(
 		event.stopPropagation();
 		// Keyboard-generated button clicks have no useful pointer coordinate.
 		// Anchor those beside the trigger instead of at the viewport origin.
-		open(event.detail > 0 ? event : undefined);
+		open(button, getActions(), event.detail > 0 ? event : undefined);
 	};
 	const onPointerEnter = (): void => {
-		if (triggerMode !== "hover" || !window.matchMedia("(hover: hover) and (pointer: fine)").matches) return;
+		if (menu || triggerMode !== "hover" || !button.win.matchMedia("(hover: hover) and (pointer: fine)").matches)
+			return;
 		window.clearTimeout(openTimer);
 		window.clearTimeout(leaveTimer);
-		openTimer = window.setTimeout(() => open(), 260);
+		openTimer = window.setTimeout(() => open(button, getActions()), 260);
 	};
 	const onPointerLeave = (): void => {
 		// Forgive a brief imprecise pointer path without making hover-open sticky.
@@ -191,19 +216,14 @@ export function mountActionMenu(
 
 	return {
 		button,
+		openGroup: open,
 		isOpen: () => menu !== null,
-		close: () => {
-			const current = menu;
-			current?.hide();
-			closeState(current ?? undefined);
-			button.focus();
-		},
+		close,
 		destroy: () => {
 			window.clearTimeout(openTimer);
 			window.clearTimeout(leaveTimer);
-			window.clearTimeout(releaseKeyTimer);
+			hide();
 			releaseMenuKeys();
-			menu?.hide();
 			button.removeEventListener("click", onClick);
 			button.removeEventListener("pointerenter", onPointerEnter);
 			button.removeEventListener("pointerleave", onPointerLeave);

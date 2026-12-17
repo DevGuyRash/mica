@@ -1,9 +1,13 @@
 import { setIcon } from "obsidian";
+import type { ActionLayoutEdit, ActionRow } from "./actionLayout";
+
+type ActionOptions<T extends string> = readonly { id: T; icon: string; label: string }[];
 
 interface ActionLayout<T extends string> {
 	className: string;
-	options: readonly { id: T; icon: string; label: string }[];
-	current: readonly T[];
+	options: ActionOptions<T>;
+	current: () => readonly ActionRow<T>[];
+	active: () => boolean;
 	defaults: readonly T[];
 	available: string;
 	chosen: string;
@@ -14,23 +18,26 @@ interface ActionLayout<T extends string> {
 	bulk?: readonly [string, string];
 	move?: readonly [string, string];
 	repeat?: T;
-	/** Resolves in submission order. False means the previous layout is still authoritative. */
-	save: (layout: T[]) => Promise<boolean>;
+	/** Admits a user action synchronously; current() is the shared projection. */
+	save: (edit: ActionLayoutEdit<T>) => Promise<boolean>;
 }
+
+type Selection<T extends string> = { row: ActionRow<T>; chosen: boolean };
 
 /** One keyboard-accessible mover for the three Settings lists. Only membership
  * changes repaint rows; selecting must retain the node, focus and scroll position
  * so Enter and the second click of a double click reach the same button. */
-export function actionComposer<T extends string>(container: HTMLElement, config: ActionLayout<T>): void {
+export function actionComposer<T extends string>(
+	container: HTMLElement,
+	config: ActionLayout<T>,
+): (nextOptions?: ActionOptions<T>) => void {
 	const root = container.createDiv({ cls: "mica-ribbon-editor " + config.className });
-	const catalog = new Map(config.options.map((item) => [item.id, item]));
-	let layout = [...config.current];
-	let saved = [...layout];
-	let latest: T[] | undefined;
-	let available: T[] = [];
+	let options = config.options;
+	let catalog = new Map(options.map((item) => [item.id, item]));
+	let chosen: readonly ActionRow<T>[] = [];
+	let available: readonly ActionRow<T>[] = [];
+	let selection: Selection<T> | null = null;
 	let selected: HTMLButtonElement | null = null;
-	let from = -1;
-	let to = -1;
 
 	function pane(label: string) {
 		const pane = root.createDiv({ cls: "mica-ribbon-pane", attr: { role: "group", "aria-label": label } });
@@ -40,6 +47,7 @@ export function actionComposer<T extends string>(container: HTMLElement, config:
 	const left = pane(config.available);
 	const middle = root.createDiv({ cls: "mica-ribbon-mid" });
 	const right = pane(config.chosen);
+	const active = () => config.active() && root.isConnected;
 
 	function control(target: HTMLElement, icon: string, label: string, run: () => void) {
 		const button = target.createEl("button", {
@@ -47,126 +55,165 @@ export function actionComposer<T extends string>(container: HTMLElement, config:
 			attr: { type: "button", "aria-label": label },
 		});
 		setIcon(button, icon);
-		button.addEventListener("click", run);
+		button.addEventListener("click", () => {
+			if (active()) run();
+		});
 		return button;
 	}
 	const add = control(middle, "chevron-right", config.add, append);
 	const remove = control(middle, "chevron-left", config.remove, discard);
 	if (config.bulk) {
 		control(middle, "chevrons-right", config.bulk[0], () => {
-			for (const id of available) if (id !== config.repeat) layout.push(id);
-			commit();
+			const all = options.filter(({ id }) => id !== config.repeat).map(({ id }) => ({ id, key: id }));
+			commit((rows) => {
+				const present = new Set(rows.map(({ id }) => id));
+				return [...rows, ...all.filter(({ id }) => !present.has(id))];
+			});
 		});
-		control(middle, "chevrons-left", config.bulk[1], () => {
-			layout = [];
-			commit();
-		});
+		control(middle, "chevrons-left", config.bulk[1], () => commit(() => []));
 	}
 	control(middle, "rotate-ccw", config.reset, () => {
-		layout = [...config.defaults];
-		commit();
+		const defaults = config.defaults.map(makeRow);
+		commit(() => defaults);
 	});
 	const order = config.move ? right.pane.createDiv({ cls: "mica-ribbon-order" }) : null;
 	const up = order && config.move && control(order, "arrow-up", config.move[0], () => move(-1));
 	const down = order && config.move && control(order, "arrow-down", config.move[1], () => move(1));
 
-	function select(row: HTMLButtonElement | null, index: number, inLayout: boolean) {
+	function makeRow(id: T): ActionRow<T> {
+		return { id, key: id === config.repeat ? Symbol() : id };
+	}
+
+	function select(button: HTMLButtonElement | null, value: Selection<T> | null) {
 		selected?.setAttribute("aria-pressed", "false");
 		selected?.removeClass("is-selected");
-		selected = row;
+		selection = value;
+		selected = button;
 		selected?.setAttribute("aria-pressed", "true");
 		selected?.addClass("is-selected");
-		from = inLayout ? -1 : index;
-		to = inLayout ? index : -1;
-		add.disabled = from < 0;
-		remove.disabled = to < 0;
-		if (up) up.disabled = to <= 0;
-		if (down) down.disabled = to < 0 || to >= layout.length - 1;
+		add.disabled = !value || value.chosen;
+		const index = value?.chosen ? chosen.findIndex(({ key }) => key === value.row.key) : -1;
+		remove.disabled = index < 0;
+		if (up) up.disabled = index <= 0;
+		if (down) down.disabled = index < 0 || index >= chosen.length - 1;
 	}
 
 	function append() {
-		if (from < 0) return;
-		const id = available[from];
-		layout.push(id);
-		if (id === config.repeat) commit(false, from);
-		else commit(true, layout.length - 1);
+		if (!selection || selection.chosen) return;
+		const { id } = selection.row;
+		const row = makeRow(id);
+		commit(
+			(rows) => (id !== config.repeat && rows.some((entry) => entry.id === id) ? [...rows] : [...rows, row]),
+			id === config.repeat ? selection : { row, chosen: true },
+		);
 	}
 	function discard() {
-		if (to < 0) return;
-		const [id] = layout.splice(to, 1);
-		commit(false, undefined, id);
+		if (!selection?.chosen) return;
+		const { row } = selection;
+		commit((rows) => rows.filter(({ key }) => key !== row.key), { row: { ...row, key: row.id }, chosen: false });
 	}
 	function move(delta: number) {
-		const next = to + delta;
-		if (to < 0 || next < 0 || next >= layout.length) return;
-		[layout[next], layout[to]] = [layout[to], layout[next]];
-		commit(true, next);
+		if (!selection?.chosen) return;
+		const { row } = selection;
+		commit((rows) => {
+			const next = [...rows];
+			const from = next.findIndex(({ key }) => key === row.key);
+			const to = from + delta;
+			if (from >= 0 && to >= 0 && to < next.length) [next[from], next[to]] = [next[to], next[from]];
+			return next;
+		}, selection);
 	}
 
-	function rows(list: HTMLElement, ids: T[], inLayout: boolean) {
+	function rows(list: HTMLElement, entries: readonly ActionRow<T>[], inLayout: boolean) {
 		const previousScroll = list.scrollTop;
 		list.empty();
-		if (ids.length === 0)
+		if (entries.length === 0)
 			list.createDiv({
 				cls: "mica-section-action-empty",
 				text: config.empty?.[inLayout ? 1 : 0] ?? (inLayout ? "No controls selected" : "All controls added"),
 			});
-		ids.forEach((id, index) => {
-			const item = catalog.get(id);
-			const label = item?.label ?? id;
+		for (const entry of entries) {
+			const item = catalog.get(entry.id);
+			const label = item?.label ?? entry.id;
 			const row = list.createEl("button", {
 				cls: "clickable-icon mica-ribbon-item",
 				attr: { type: "button", "aria-pressed": "false" },
 			});
 			setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), item?.icon ?? "help-circle");
-			row.createSpan({ text: id === config.repeat && !inLayout ? label + " (repeatable)" : label });
-			row.addEventListener("click", () => select(row, index, inLayout));
+			row.createSpan({ text: entry.id === config.repeat && !inLayout ? label + " (repeatable)" : label });
+			const value = { row: entry, chosen: inLayout };
+			row.addEventListener("click", () => {
+				if (active()) select(row, value);
+			});
 			row.addEventListener("dblclick", () => {
-				select(row, index, inLayout);
+				if (!active()) return;
+				select(row, value);
 				if (inLayout) discard();
 				else append();
 			});
-		});
+		}
 		list.scrollTop = previousScroll;
 	}
 
-	function paint() {
-		const active = new Set(layout);
-		available = [];
-		if (!config.move) layout = [];
-		for (const { id } of config.options) {
-			if (!active.has(id) || id === config.repeat) available.push(id);
-			if (!config.move && active.has(id)) layout.push(id);
-		}
+	function paint(): void {
+		const current = config.current();
+		const ids = new Set(current.map(({ id }) => id));
+		chosen = config.move ? current : options.filter(({ id }) => ids.has(id)).map(({ id }) => ({ id, key: id }));
+		available = options.filter(({ id }) => id === config.repeat || !ids.has(id)).map(({ id }) => ({ id, key: id }));
 		rows(left.list, available, false);
-		rows(right.list, layout, true);
-		select(null, -1, false);
+		rows(right.list, chosen, true);
+		select(null, null);
 	}
-	function commit(inLayout = false, index = -1, removed?: T) {
-		const item = inLayout ? layout[index] : removed;
-		paint();
-		const list = inLayout ? right.list : left.list;
-		if (removed !== undefined) index = available.indexOf(removed);
-		else if (item !== undefined && !config.move) index = layout.indexOf(item);
-		const row = index < 0 ? null : list.children.item(index);
-		if (row && row.instanceOf(HTMLButtonElement)) {
-			select(row, index, inLayout);
-			row.focus({ preventScroll: true });
-			row.scrollIntoView({ block: "nearest" });
+
+	function restoreSelection(target: Selection<T>, focus: boolean, fallback = false): void {
+		const list = target.chosen ? right.list : left.list;
+		const entries = target.chosen ? chosen : available;
+		let index = entries.findIndex(({ key }) => key === target.row.key);
+		if (index < 0 && (!target.chosen || target.row.id !== config.repeat))
+			index = entries.findIndex(({ id }) => id === target.row.id);
+		const button = list.children.item(index);
+		if (button?.instanceOf(HTMLButtonElement)) {
+			select(button, { row: entries[index], chosen: target.chosen });
+			if (focus) button.focus({ preventScroll: true });
+			if (!fallback && focus) button.scrollIntoView({ block: "nearest" });
+		} else if (fallback && focus) {
+			(right.list.querySelector("button") ?? left.list.querySelector("button"))?.focus({ preventScroll: true });
 		}
-		const next = (latest = [...layout]);
-		void config.save(next).then((ok) => {
-			if (ok) saved = next;
-			else if (latest === next) {
-				const restoreFocus = root.contains(root.ownerDocument.activeElement);
-				layout = [...saved];
-				paint();
-				if (restoreFocus)
-					(right.list.querySelector("button") ?? left.list.querySelector("button"))?.focus({
-						preventScroll: true,
-					});
-			}
-		});
+	}
+
+	function refresh(nextOptions = options): void {
+		if (!active()) return;
+		// Rollback can also restore definitions absent when this composer mounted.
+		const optionsChanged =
+			nextOptions !== options &&
+			(nextOptions.length !== options.length ||
+				nextOptions.some(
+					({ id, label, icon }, index) =>
+						id !== options[index].id || label !== options[index].label || icon !== options[index].icon,
+				));
+		const latest = config.current();
+		if (
+			!optionsChanged &&
+			latest.length === chosen.length &&
+			latest.every(({ key }, index) => key === chosen[index].key)
+		)
+			return;
+		if (optionsChanged) {
+			options = nextOptions;
+			catalog = new Map(options.map((item) => [item.id, item]));
+		}
+		const previous = selection;
+		const hadFocus = selected === root.ownerDocument.activeElement;
+		paint();
+		if (previous) restoreSelection(previous, hadFocus, true);
+	}
+
+	function commit(edit: ActionLayoutEdit<T>, target?: Selection<T>): void {
+		const result = config.save(edit);
+		paint();
+		if (target) restoreSelection(target, true);
+		void result.then(() => refresh());
 	}
 	paint();
+	return refresh;
 }

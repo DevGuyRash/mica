@@ -1,6 +1,6 @@
 {
 	"name": "mica",
-	"version": "0.3.2",
+	"version": "0.4.0",
 	"description": "Versioned, structured content blocks for Obsidian \u2014 fast nested tabs and grids with first-class version history and Meld-class diffing.",
 	"type": "module",
 	"private": true,
@@ -14,11 +14,13 @@
 		"smoke": "node tests/smoke.mjs",
 		"e2e": "node scripts/e2e.mjs",
 		"e2e:minimum": "MICA_E2E_PROFILE=minimum node scripts/e2e.mjs",
+		"e2e:pinned": "MICA_E2E_PROFILE=pinned node scripts/e2e.mjs",
 		"e2e:mobile": "MICA_E2E_PROFILE=mobile node scripts/e2e.mjs",
+		"e2e:mobile:replay": "MICA_E2E_PROFILE=mobile-replay node scripts/e2e.mjs",
 		"e2e:latest": "MICA_E2E_PROFILE=desktop-latest node scripts/e2e.mjs",
 		"build": "pnpm run wasm && node esbuild.config.mjs production",
 		"dev": "node esbuild.config.mjs",
-		"typecheck": "tsc --noEmit",
+		"typecheck": "tsc --noEmit && tsc --noEmit -p tests/e2e/tsconfig.json",
 		"lint": "eslint .",
 		"lint:fix": "eslint . --fix",
 		"format": "prettier --write .",
@@ -65,8 +67,8 @@
 		"test:e2e-config": "node --import tsx --test tests/e2e-config.test.mjs",
 		"test:release": "node --test tests/release-contract.test.mjs",
 		"release:parity": "node scripts/release.mjs parity --upstream",
-		"release:qualify": "pnpm run release:validate && pnpm run e2e && pnpm run e2e:minimum && pnpm run e2e:mobile",
-		"release:advisory": "pnpm run e2e:latest",
+		"release:qualify": "pnpm run release:validate && pnpm run e2e:latest && pnpm run e2e:mobile",
+		"release:advisory": "pnpm run e2e:minimum",
 		"release:validate": "pnpm run audit:prod && cargo deny check advisories && pnpm run build && pnpm run check && pnpm run lint:obsidian && pnpm run test:release && pnpm run test:version-stress && cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo build --release -p mica-cli --locked && pnpm run check:release:assets && pnpm run smoke",
 		"lint:scanner-css": "stylelint styles.css --config stylelint.obsidian-scanner.json"
 	},
@@ -115,6 +117,7 @@
 		"typescript": "~5.9.0",
 		"typescript-eslint": "8.65.0",
 		"wdio-obsidian-reporter": "^3.1.1",
-		"wdio-obsidian-service": "^3.1.1"
+		"wdio-obsidian-service": "^3.1.1",
+		"webdriverio": "^9.29.1"
 	}
 }

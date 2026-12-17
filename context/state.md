@@ -1,45 +1,23 @@
 # Mica — Active State
 
-- Live central-storage cutover still needs supported real-Obsidian staging
-  verification, a fresh writer/Sync barrier and an independent current backup.
-  Preserve original ledgers, journals, captured copies and accepted/rejected
-  private stages until guarded cutover and rollback acceptance are complete.
+## Release and storage
 
-- WHEN preparing the next public release THEN you SHALL complete the physical Android/iOS, real two-device Obsidian Sync and clean-vault artifact-install gates in `RELEASING.md`. The public repository and initial Community submission are established.
-- The v0.2 rebuild still needs daily-driver use in a real vault; focus on editor feel, pointer drag/drop, folds, the versions timeline, and grid boundary controls.
+- WHEN preparing a public release THEN you SHALL complete the full current stable desktop suite and dedicated touch-emulation suite in [RELEASING.md](../RELEASING.md). The older install minimum is best effort, not a desktop release gate. Physical-device smoke is optional. Require the published version’s Community review and verified artifacts before clean-vault installation and smoke testing. Record each result separately from source checks.
+- Existing-vault transfers need a current independent backup, a writer barrier (including Sync if used), real-Obsidian staging, and checks of history, restoration, and rollback. Retain original ledgers, journals, captured copies, and accepted/rejected stages until those checks pass. No automatic transfer of pre-0.3.0 histories or object garbage collection is available.
+- For optional Sync coverage, record what was actually tested. A pair of synced devices is not a prerequisite for publication or activation.
+
+## Open validation and compatibility risks
+
+- Exercise editing, pointer drag/drop, folds, version history, and grid boundaries in day-to-day use. Test with a disposable vault before any live installation.
 - The external 46-file legacy migration corpus and sustained 13k-line/60-fps performance claim still need recorded evidence; the PRD marks both as unverified.
 - WHEN bumping the externalized CodeMirror/Lezer packages THEN you SHALL run a live-Obsidian highlighting check; TypeScript remains pinned to `~5.9` until its ESLint toolchain supports the next major.
 - CLI `watch` and a concurrently running Obsidian instance remain an unverified operating mode; use `watch` with Obsidian closed until that concurrency case is exercised.
 - Permanent checkpoint purging remains undecided: Sync-safe removal needs a durable tombstone and shared-object reachability rules; timeline removal is the only supported deletion path for now.
-- Icon packs are the plugin's only network use and have not been exercised in a
-  real vault. Every manifest URL was verified live, but enabling a pack,
-  browsing its catalog, and rendering a chosen icon end to end has only been
-  checked by unit tests. Twemoji and Iconoir have no name index, so they are
-  reachable by typing `pack:name` and are not browsable.
-- Legacy lineage inference is new: a ledger with no recorded parents now derives
-  them when its head progression proves linearity. Vaults with older ledgers
-  should confirm Auto resolves to the checkpoint they expect before trusting a
-  comparison.
-- Callouts and fenced code became combine candidates, which newly exposes the
-  reducer's mixed-merge path to drag-and-drop as well as the menu. Dropping one
-  section onto a callout now dissolves it into the merged section; the bytes
-  round-trip through uncombine, but the dwell gesture over unlike kinds has only
-  been exercised by the menu path in tests.
+- Confirm optional icon pack search, selection, and rendering in a real vault. Twemoji and Iconoir have no name index in [the pack definitions](../src/icons/iconPacks.ts); use `pack:name` for those.
+- For older ledgers without explicit parents, check that **Auto** selects the expected comparison base. The legacy inference path relies on evidence of a linear head progression.
+- Check pointer dwell over mixed section kinds in a real editor. [Section tests](../tests/e2e/specs/70-sections.e2e.ts) exercise mixed grouping through the menu and dwell with a visible target. These are distinct cases: verify document order, loss of separate interactive controls while grouped, and source recovery on uncombine.
 - Blocks written before 2026-07-12 may contain closers serialized onto a leaf
   (`a:::`). No current path produces this and diffs report it faithfully, but
   there is no repair command; deciding whether to offer one is open, since it
   would rewrite stored history.
-- The Jul 2026 `brace-expansion` OOM advisory remains in WDIO/ESLint's dev-only transitive graph: v5 fixes the issue but is export-incompatible with their pinned `minimatch` branches. Production dependencies audit clean; remove this risk when those tools accept the patched major.
-
-- Central storage format 1 has passed focused isolated qualification on
-  `67400e3`: plugin WASM/production JavaScript and native CLI builds, TypeScript
-  checking, 27 plugin storage/guard scenarios, seven native history/routing/
-  recovery scenarios, decoded asset/privacy/notice review and core export/version
-  integrity. Dependencies were relinked offline from the frozen lockfile. These
-  results do not establish full-suite, real-Obsidian, mobile, Sync/concurrency or
-  cross-host qualification. The integrated review candidate still needs its
-  fresh exact-SHA official preview, staged artifact installation and the owner's
-  independently backed-up one-off Kingdom transfer with history/restore checks.
-  Retain all old state until cutover and recovery verification complete; no
-  automatic conversion or object GC exists. Existing fallback and E2E fixture
-  adapters are updated for central identities/shared objects but remain unrun.
+- Check development dependency findings against the current [overrides](../pnpm-workspace.yaml) and [lockfile](../pnpm-lock.yaml). The `brace-expansion` 1.x and 2.x branches have separate pins. A production-only audit cannot certify the WDIO or ESLint development dependency graph.

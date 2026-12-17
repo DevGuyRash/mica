@@ -1,3 +1,3 @@
 # Mica — State
 
-Active operational state is maintained in `context/state.md`.
+See [active operational state](context/state.md) for outstanding work and risks.

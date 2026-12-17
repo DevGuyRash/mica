@@ -1,6 +1,5 @@
 import { browser, expect } from "@wdio/globals";
-import { Key } from "webdriverio";
-import { clickLatestMenuItem, seedAndOpenNote } from "../helpers";
+import { clickLatestMenuItem, closeMicaVersionHistory, seedAndOpenNote } from "../helpers";
 
 async function seedAndOpen(path: string, content: string): Promise<void> {
 	await seedAndOpenNote(path, content, { overwriteExisting: true });
@@ -34,16 +33,6 @@ async function openHistory(blockId: string): Promise<void> {
 		() => browser.executeObsidian(() => Boolean(document.querySelector(".mica-versions-modal"))),
 		{ timeout: 10_000, timeoutMsg: `version history did not open for block ${blockId}` },
 	);
-}
-
-async function closeHistory(): Promise<void> {
-	await browser.executeObsidian(() => {
-		(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-	});
-	await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-		timeout: 8000,
-		timeoutMsg: "version history did not close",
-	});
 }
 
 /** Toolbar controls are identified by their visible text, the same way a user finds them. */
@@ -173,7 +162,7 @@ describe("version history comparison", function () {
 		});
 
 		afterEach(async function () {
-			await closeHistory();
+			await closeMicaVersionHistory({ allowAbsent: true });
 		});
 
 		it("never renders the comparison base as one of its own columns", async function () {
@@ -403,7 +392,7 @@ describe("version history comparison", function () {
 		});
 
 		afterEach(async function () {
-			await closeHistory();
+			await closeMicaVersionHistory({ allowAbsent: true });
 		});
 
 		it("names elements by location, type and ordinal rather than their content", async function () {
@@ -663,7 +652,7 @@ describe("version history comparison", function () {
 		});
 
 		afterEach(async function () {
-			await closeHistory();
+			await closeMicaVersionHistory({ allowAbsent: true });
 		});
 
 		it("switches tabs without disturbing the selection, and selects the tab on Ctrl-click", async function () {
@@ -758,6 +747,23 @@ describe("version history comparison", function () {
 			expect(panel).toBeDefined();
 			expect(panel?.ordinal).toBeNull();
 			expect(panel?.badge === "none" || panel?.badge === "normal").toBe(true);
+			// The host pairs its text with its own accent, not a possibly pale Mica palette.
+			const colors = await browser.executeObsidian(() => {
+				const target = document.querySelector<HTMLElement>(
+					".mica-inspector-render .mica-tab-chip.is-inspect-selected[data-mica-inspect-order]",
+				)!;
+				const previous = target.style.cssText;
+				try {
+					target.style.setProperty("--mica-accent", "#c5aae9");
+					target.style.setProperty("--interactive-accent", "#002244");
+					target.style.setProperty("--text-on-accent", "#ffffff");
+					const style = getComputedStyle(target, "::after");
+					return [style.backgroundColor, style.color];
+				} finally {
+					target.style.cssText = previous;
+				}
+			});
+			expect(colors).toEqual(["rgb(0, 34, 68)", "rgb(255, 255, 255)"]);
 		});
 	});
 
@@ -783,46 +789,41 @@ describe("version history comparison", function () {
 		});
 
 		it("adds and edits a label from the row menu", async function () {
-			await openVersionMenu(await versionIdByLabel("v2"));
+			const versionId = await versionIdByLabel("v2");
+			async function saveLabel(previous: string, next: string): Promise<void> {
+				const modal = browser.$(".mica-version-label-modal");
+				const input = modal.$('input[aria-label="Version label"]');
+				await input.waitForDisplayed();
+				expect(await input.getValue()).toBe(previous);
+				await input.setValue(next);
+				await modal.$("button=Save label").click();
+				// The ledger is written before history reloads. Reopening the row
+				// menu while the form still says Saving can target stale metadata.
+				await modal.waitForExist({ reverse: true, timeoutMsg: "the saved label form did not close" });
+				const state = await browser.executeObsidian(
+					async (_, path, blockId, selected) => {
+						const versions = await window.mica.versionsList(path, blockId);
+						const row = document.querySelector(
+							`.mica-versions-modal .mica-vrow[data-mica-version="${CSS.escape(selected)}"]`,
+						);
+						return {
+							persisted: versions.find((version) => version.versionId === selected)?.label ?? null,
+							rendered: row?.querySelector(".mica-vrow-label")?.textContent ?? null,
+						};
+					},
+					note,
+					id,
+					versionId,
+				);
+				expect(state).toEqual({ persisted: next, rendered: next });
+			}
+
+			await openVersionMenu(versionId);
 			await clickLatestMenuItem("Add label…");
-			await browser.waitUntil(
-				() =>
-					browser.executeObsidian(() =>
-						Boolean(document.querySelector('.mica-version-label-modal input[aria-label="Version label"]')),
-					),
-				{ timeout: 8000, timeoutMsg: "the label prompt never opened" },
-			);
-			await browser.executeObsidian(() => {
-				const modal = document.querySelector<HTMLElement>(".mica-version-label-modal")!;
-				const input = modal.querySelector<HTMLInputElement>('input[aria-label="Version label"]')!;
-				input.value = "milestone";
-				input.dispatchEvent(new Event("input", { bubbles: true }));
-				Array.from(modal.querySelectorAll<HTMLButtonElement>("button"))
-					.find((button) => button.textContent?.trim() === "Save label")
-					?.click();
-			});
-			await browser.waitUntil(
-				() =>
-					browser.executeObsidian(
-						async (_, path, blockId) => {
-							const versions = await window.mica.versionsList(path, blockId);
-							return versions.some((version) => version.label === "milestone");
-						},
-						note,
-						id,
-					),
-				{ timeout: 10_000, timeoutMsg: "the label was never persisted" },
-			);
-			// The menu reflects that a label now exists.
-			await openVersionMenu(await versionIdByLabel("v2"));
-			expect(
-				await browser.executeObsidian(() =>
-					Array.from(document.querySelectorAll<HTMLElement>("body > .menu .menu-item-title")).map(
-						(item) => item.textContent?.trim() ?? "",
-					),
-				),
-			).toContain("Edit label…");
-			await browser.keys([Key.Escape]);
+			await saveLabel("", "milestone");
+			await openVersionMenu(versionId);
+			await clickLatestMenuItem("Edit label…");
+			await saveLabel("milestone", "revised milestone");
 		});
 
 		it("pins a comparison base from the row menu and keeps it out of the columns", async function () {
@@ -896,7 +897,7 @@ describe("version history comparison", function () {
 					),
 				{ timeout: 12_000, timeoutMsg: "HEAD did not move to the chosen checkpoint" },
 			);
-			await closeHistory();
+			await closeMicaVersionHistory({ allowAbsent: true });
 			await browser.executeObsidian(
 				async (_, path, blockId) => {
 					await window.mica.blockUpdate(path, blockId, "branched\n");
@@ -976,11 +977,7 @@ describe("version history comparison", function () {
 		});
 
 		afterEach(async function () {
-			await browser.executeObsidian(() => {
-				(
-					document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null
-				)?.click();
-			});
+			await closeMicaVersionHistory({ allowAbsent: true });
 		});
 	});
 });
