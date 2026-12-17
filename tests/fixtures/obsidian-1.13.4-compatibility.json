@@ -1,0 +1,8 @@
+{
+	"source": "https://github.com/jesse-r-s-hines/wdio-obsidian-service/blob/b3d917e33eef09ac65c9550beee8b6f8a85ba6bc/obsidian-versions.json",
+	"changelog": "https://obsidian.md/changelog/2026-07-30-desktop-v1.13.4/",
+	"version": "1.13.4",
+	"isBeta": false,
+	"minInstallerVersion": "1.5.8",
+	"maxInstallerVersion": "1.13.4"
+}

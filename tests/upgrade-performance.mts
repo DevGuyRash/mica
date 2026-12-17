@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 import { performance } from "node:perf_hooks";
 import { copyNodes } from "../src/ui/copyPayload.ts";
@@ -23,6 +24,42 @@ const TIME_BUDGET_MS = {
 const HEAP_BUDGET_BYTES = 192 * MIB;
 const ARRAY_BUFFER_BUDGET_BYTES = 64 * MIB;
 const RANGE_BUDGET_BYTES = 16 * MIB;
+
+const wasmBytes = await readFile(new URL("../src/wasm/pkg/mica_core_bg.wasm", import.meta.url));
+
+async function checkHistoryProbe(
+	label: string,
+	source: string,
+	containsContent: boolean,
+	budget: number,
+): Promise<void> {
+	// wasm-bindgen caches one instance per module. Give each probe fresh linear
+	// memory so a prior high-water mark cannot hide allocations in this shape.
+	const url = new URL("../src/wasm/pkg/mica_core.js", import.meta.url);
+	url.searchParams.set("history-probe", label);
+	const core = (await import(url.href)) as typeof import("../src/wasm/pkg/mica_core.js");
+	const wasm = await core.default({ module_or_path: wasmBytes });
+	assert.ok(
+		typeof wasm === "object" && wasm !== null && "memory" in wasm && wasm.memory instanceof WebAssembly.Memory,
+	);
+	const initialBytes = wasm.memory.buffer.byteLength;
+	assert.equal(core.has_content(source), containsContent);
+	assert.equal(core.content_signature(source) !== core.content_signature(""), containsContent);
+	const growth = wasm.memory.buffer.byteLength - initialBytes;
+	assert.ok(
+		growth <= budget,
+		`${label} grew WASM memory by ${growth} bytes for ${source.length} bytes (limit ${budget})`,
+	);
+}
+
+// Many short lines must not need an owned tree or one offset per line.
+const emptyTabs = "tab: Empty\n".repeat(8192) + "\n".repeat(131072);
+await checkHistoryProbe("empty history", emptyTabs, false, MIB);
+
+// One long line needs the input copy across the JS/WASM boundary, but neither
+// a second copy of the leaf nor an offset table sized by its byte length.
+const singleLine = "x".repeat(4 * MIB);
+await checkHistoryProbe("single long history line", singleLine, true, singleLine.length + MIB / 4);
 
 interface Measurement<T> {
 	value: T;

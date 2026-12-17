@@ -1,5 +1,6 @@
 import { parseCallout } from "./calloutFence";
 import { parseCodeFence } from "./codeFence";
+import { DragGeometry, containsPoint, intersect } from "./dragGeometry";
 import type { StructOp } from "../cst/ops";
 
 /**
@@ -90,72 +91,44 @@ export interface DragSpec {
 }
 
 interface Slot {
-	parentPath: number[];
 	index: number;
-	/** Indicator line geometry (viewport coordinates). */
+	into: boolean;
+	/** Indicator box and distance point in viewport coordinates. */
 	x: number;
 	y: number;
 	w: number;
 	h: number;
-	/** Distance reference point. */
 	cx: number;
 	cy: number;
-	/** The owning container's bounds (pointer gating) and nesting depth. */
-	container: {
-		el: HTMLElement;
-		rootEl: HTMLElement;
-		left: number;
-		top: number;
-		right: number;
-		bottom: number;
-		depth: number;
-	};
-	/** Grid column metadata (cell drags): the flow indices of this column's
-	 *  cells plus the same-column landing indices above/below this gap. */
+	container: SlotContainer;
+	/** Full structural column membership, including its offscreen cells. */
 	col?: { up?: number; down?: number; members: ReadonlySet<number> };
 }
 
-/** A drop container captured once per drag. Structure (elements, indices,
- *  lengths) cannot change mid-drag — ops apply only on drop and spring-loading
- *  merely toggles classes — so only rects are re-read per recompute. */
+/** Structure and indices are stable until drop; spring-loading only changes paint. */
 interface SlotContainer {
 	el: HTMLElement;
-	/** The `.mica` block root this container belongs to. */
 	rootEl: HTMLElement;
 	parentPath: number[];
 	len: number;
-	horizontal: boolean;
 	depth: number;
 	kids: { el: HTMLElement; idx: number }[];
-	/** Live viewport bounds, refreshed only when slot geometry is recomputed. */
-	left: number;
-	top: number;
-	right: number;
-	bottom: number;
+	columns?: ReturnType<typeof collectCellColumns>;
+	visible: DOMRectReadOnly;
+	limit: DOMRectReadOnly;
 }
 
-/** A same-block compatible target captured once when a gesture starts. Its
- * numeric bounds are refreshed only when layout can move (scroll/tab switch),
- * so pointer frames never query or rebuild the candidate DOM collection. */
 interface CombineCandidate {
 	el: CombineTargetElement;
 	spec: CombineSpec;
-	left: number;
-	top: number;
-	right: number;
-	bottom: number;
 }
 
 interface SpringTarget {
 	el: HTMLElement;
 	button: HTMLElement;
-	left: number;
-	top: number;
-	right: number;
-	bottom: number;
 }
 
-type SpringBuckets = Map<number, Map<number, SpringTarget[]>>;
+type DropOffer = { kind: "slot"; slot: Slot } | { kind: "combine"; candidate: CombineCandidate };
 
 /** Block roots expose their op hook for cross-block drops. */
 export interface CrossBlockMove {
@@ -175,19 +148,18 @@ export type BlockApplyHost = HTMLElement & {
 
 interface ActiveDrag {
 	spec: DragSpec;
+	apply: (op: StructOp) => boolean | void;
 	sourceRoot: HTMLElement;
 	source: HTMLElement;
-	/** The dragged item's bounds at drag start — its "home". While the
-	 *  pointer stays inside, NO slot is offered: a wiggle must never commit
-	 *  the nearest real move just because the no-op gaps are excluded. */
-	home: DOMRect;
+	home: DOMRectReadOnly;
 	ghost: HTMLElement;
 	indicator: HTMLElement;
 	scroller: HTMLElement | null;
-	containers: SlotContainer[];
+	geometry: DragGeometry;
+	containers: Map<HTMLElement, SlotContainer>;
 	slots: Slot[];
-	current: Slot | null;
-	combineTargets: CombineCandidate[];
+	advertised: DropOffer | null;
+	combineTargets: Map<HTMLElement, CombineCandidate>;
 	combineArmed: CombineCandidate | null;
 	combineReady: CombineCandidate | null;
 	combineTimer: number | null;
@@ -198,68 +170,33 @@ interface ActiveDrag {
 	offsetX: number;
 	offsetY: number;
 	markedEl: HTMLElement | null;
-	springChips: readonly SpringTarget[];
-	springTargets: SpringBuckets;
+	springScope: Element;
+	springChips: Map<HTMLElement, SpringTarget>;
 	springTarget: SpringTarget | null;
 	springTimer: number | null;
-	scrollRaf: number | null;
+	frame: number | null;
+	dirty: boolean;
+	scrollDelta: number;
 	cleanup: () => void;
 }
 
 let active: ActiveDrag | null = null;
 
 const SPRING_LOAD_DELAY_MS = 300;
-const SPRING_BUCKET_PX = 96;
 const COMBINE_DWELL_MS = 650;
 const COMBINE_STATIONARY_PX = 6;
+const GUTTER_PX = 12;
+const MARKER_PX = 3;
 
 const parsePath = (s: string | undefined): number[] => (s ? s.split(".").map(Number) : []);
 
-function collectSpringChips(scope: Element): SpringTarget[] {
-	const chips: SpringTarget[] = [];
+function collectSpringChips(scope: Element): Map<HTMLElement, SpringTarget> {
+	const chips = new Map<HTMLElement, SpringTarget>();
 	for (const el of scope.querySelectorAll<HTMLElement>(".mica-tab-chip")) {
 		const button = el.querySelector<HTMLElement>(".mica-tab-btn");
-		if (button) chips.push({ el, button, left: 0, top: 0, right: 0, bottom: 0 });
+		if (button) chips.set(el, { el, button });
 	}
 	return chips;
-}
-
-function springTargets(chips: readonly SpringTarget[]): SpringBuckets {
-	const buckets: SpringBuckets = new Map();
-	for (const target of chips) {
-		if (target.button.classList.contains("is-active")) continue;
-		const rect = target.el.getBoundingClientRect();
-		target.left = rect.left;
-		target.top = rect.top;
-		target.right = rect.right;
-		target.bottom = rect.bottom;
-		for (let y = Math.floor(rect.top / SPRING_BUCKET_PX); y <= Math.floor(rect.bottom / SPRING_BUCKET_PX); y++) {
-			let row = buckets.get(y);
-			if (!row) {
-				row = new Map();
-				buckets.set(y, row);
-			}
-			for (
-				let x = Math.floor(rect.left / SPRING_BUCKET_PX);
-				x <= Math.floor(rect.right / SPRING_BUCKET_PX);
-				x++
-			) {
-				const entries = row.get(x) ?? [];
-				entries.push(target);
-				row.set(x, entries);
-			}
-		}
-	}
-	return buckets;
-}
-
-function springTargetAt(d: ActiveDrag, x: number, y: number): SpringTarget | null {
-	const candidates = d.springTargets.get(Math.floor(y / SPRING_BUCKET_PX))?.get(Math.floor(x / SPRING_BUCKET_PX));
-	if (!candidates) return null;
-	for (const target of candidates) {
-		if (x >= target.left && x <= target.right && y >= target.top && y <= target.bottom) return target;
-	}
-	return null;
 }
 
 /**
@@ -276,40 +213,59 @@ export function makeDraggable(
 	const resolved: DragSpec = typeof spec === "string" ? { kind: spec, fromPath: path } : spec;
 	handle.addClass("mica-draggable");
 	handle.addEventListener("pointerdown", (down: PointerEvent) => {
-		if (down.button !== 0 || down.ctrlKey || down.metaKey) return;
+		if (
+			active ||
+			down.button !== 0 ||
+			down.ctrlKey ||
+			down.metaKey ||
+			(down.pointerType === "touch" && !down.isPrimary)
+		)
+			return;
+		// Native touch pan belongs to the whole label, except the explicit grip.
+		if (
+			resolved.kind === "tab" &&
+			down.pointerType === "touch" &&
+			!(down.targetNode?.instanceOf(Element) && down.targetNode.closest(".mica-tab-grip"))
+		)
+			return;
 		const item = itemEl ?? handle;
-		const startX = down.clientX;
-		const startY = down.clientY;
-		let started = false;
-
+		const win = handle.win;
+		let drag: ActiveDrag | null = null;
+		const detach = (): void => {
+			win.removeEventListener("pointermove", move, true);
+			win.removeEventListener("pointerup", up, true);
+			win.removeEventListener("pointercancel", up, true);
+		};
 		const move = (e: PointerEvent): void => {
-			if (!started) {
-				if (Math.hypot(e.clientX - startX, e.clientY - startY) < 5) return;
-				started = true;
-				// Suppress the click that would otherwise follow this drag.
+			if (e.pointerId !== down.pointerId) return;
+			if (drag === null) {
+				if (Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) < 5) return;
+				drag = beginDrag(e, resolved, item, apply, () => {
+					detach();
+					// If no click follows, don't swallow the next real click.
+					win.setTimeout(() => handle.removeEventListener("click", swallowClick, true), 0);
+				});
+				if (!drag) {
+					detach();
+					return;
+				}
 				handle.addEventListener("click", swallowClick, { capture: true, once: true });
-				beginDrag(e, resolved, item, apply);
 			}
-			if (active) dragMove(e);
+			if (active === drag) dragMove(drag, e);
 		};
 		const up = (e: PointerEvent): void => {
-			window.removeEventListener("pointermove", move, true);
-			window.removeEventListener("pointerup", up, true);
-			window.removeEventListener("pointercancel", up, true);
-			if (active) {
-				e.preventDefault();
-				e.stopPropagation();
-				finishDrag(e.type === "pointerup");
+			if (e.pointerId !== down.pointerId) return;
+			if (!drag || active !== drag) {
+				detach();
+				return;
 			}
-			if (started) {
-				// If no click follows (released off-element), disarm the one-shot
-				// swallow so the NEXT real click isn't eaten.
-				window.setTimeout(() => handle.removeEventListener("click", swallowClick, { capture: true }), 0);
-			}
+			e.preventDefault();
+			e.stopPropagation();
+			finishDrag(drag, e.type === "pointerup" ? e : null);
 		};
-		window.addEventListener("pointermove", move, true);
-		window.addEventListener("pointerup", up, true);
-		window.addEventListener("pointercancel", up, true);
+		win.addEventListener("pointermove", move, true);
+		win.addEventListener("pointerup", up, true);
+		win.addEventListener("pointercancel", up, true);
 	});
 }
 
@@ -318,45 +274,69 @@ function swallowClick(e: MouseEvent): void {
 	e.stopPropagation();
 }
 
-function beginDrag(e: PointerEvent, spec: DragSpec, item: HTMLElement, apply: (op: StructOp) => boolean | void): void {
+function beginDrag(
+	e: PointerEvent,
+	spec: DragSpec,
+	item: HTMLElement,
+	apply: (op: StructOp) => boolean | void,
+	detachPointer: () => void,
+): ActiveDrag | null {
 	const root = item.closest<HTMLElement>(".mica");
-	if (!root) return;
-
+	if (!root || active) return null;
+	const doc = item.ownerDocument;
+	const win = item.win;
 	const rect = item.getBoundingClientRect();
 	const ghost = item.cloneNode(true) as HTMLElement;
 	ghost.addClass("mica-drag-ghost");
 	ghost.style.width = `${Math.min(rect.width, 360)}px`;
-	document.body.appendChild(ghost);
-
-	const indicator = document.body.createDiv({ cls: "mica-drop-indicator" });
+	doc.body.appendChild(ghost);
+	const indicator = doc.body.createDiv({ cls: "mica-drop-indicator" });
 	item.addClass("mica-dragging");
-	document.body.addClass("mica-dnd-active");
-
-	const onKey = (ke: KeyboardEvent): void => {
-		if (ke.key === "Escape") {
-			ke.preventDefault();
-			ke.stopPropagation();
-			finishDrag(false);
-		}
-	};
-	window.addEventListener("keydown", onKey, true);
+	doc.body.addClass("mica-dnd-active");
 
 	const containers = collectContainers(root, spec);
 	const combineTargets = collectCombineTargets(root, item, spec);
 	const springScope = root.closest(".cm-editor, .markdown-preview-view") ?? root;
 	const springChips = collectSpringChips(springScope);
-	refreshCombineTargets(combineTargets);
-	active = {
+	const scroller = root.closest<HTMLElement>(".cm-scroller, .markdown-preview-view");
+	function* geometryElements(): IterableIterator<HTMLElement> {
+		yield item;
+		if (scroller) yield scroller;
+		yield* combineTargets.keys();
+		yield* springChips.keys();
+		for (const container of containers.values()) {
+			yield container.el;
+			for (const kid of container.kids) yield kid.el;
+		}
+	}
+	const geometry = new DragGeometry(doc, geometryElements());
+
+	const onKey = (ke: KeyboardEvent): void => {
+		if (ke.key === "Escape") {
+			ke.preventDefault();
+			ke.stopPropagation();
+			finishDrag(drag, null);
+		}
+	};
+	const onLayout = (): void => invalidateDrag(drag);
+	const onClose = (): void => finishDrag(drag, null);
+	const onScroll = (event: Event): void => {
+		if (geometry.tracksScroll(event.target)) onLayout();
+	};
+	const resize = new ResizeObserver(onLayout);
+	const drag: ActiveDrag = {
 		spec,
+		apply,
 		sourceRoot: root,
 		source: item,
 		home: rect,
 		ghost,
 		indicator,
-		scroller: root.closest<HTMLElement>(".cm-scroller, .markdown-preview-view"),
+		scroller,
+		geometry,
 		containers,
-		slots: computeSlots(containers, spec, root),
-		current: null,
+		slots: [],
+		advertised: null,
 		combineTargets,
 		combineArmed: null,
 		combineReady: null,
@@ -366,25 +346,41 @@ function beginDrag(e: PointerEvent, spec: DragSpec, item: HTMLElement, apply: (o
 		pointerX: e.clientX,
 		pointerY: e.clientY,
 		markedEl: null,
+		springScope,
 		springChips,
-		springTargets: springTargets(springChips),
 		offsetX: e.clientX - rect.left,
 		offsetY: e.clientY - rect.top,
 		springTarget: null,
 		springTimer: null,
-		scrollRaf: null,
+		frame: null,
+		dirty: false,
+		scrollDelta: 0,
 		cleanup: () => {
-			window.removeEventListener("keydown", onKey, true);
+			detachPointer();
+			win.removeEventListener("keydown", onKey, true);
+			doc.removeEventListener("scroll", onScroll, true);
+			win.removeEventListener("resize", onLayout);
+			win.removeEventListener("pagehide", onClose);
+			win.visualViewport?.removeEventListener("resize", onLayout);
+			win.visualViewport?.removeEventListener("scroll", onLayout);
+			resize.disconnect();
 			ghost.remove();
 			indicator.remove();
-			item.removeClass("mica-combine-arming", "mica-combine-ready");
 			item.removeClass("mica-dragging");
-			document.body.removeClass("mica-dnd-active");
+			doc.body.removeClass("mica-dnd-active");
 		},
 	};
-	// Stash the apply hook on the drag (typed loosely to keep the struct lean).
-	(active as ActiveDrag & { apply?: (op: StructOp) => boolean | void }).apply = apply;
-	dragMove(e);
+	active = drag;
+	win.addEventListener("keydown", onKey, true);
+	doc.addEventListener("scroll", onScroll, { capture: true, passive: true });
+	win.addEventListener("resize", onLayout);
+	win.addEventListener("pagehide", onClose);
+	win.visualViewport?.addEventListener("resize", onLayout);
+	win.visualViewport?.addEventListener("scroll", onLayout);
+	resize.observe(root);
+	if (scroller && scroller !== root) resize.observe(scroller);
+	measureDrag(drag);
+	return drag;
 }
 
 /**
@@ -394,11 +390,11 @@ function beginDrag(e: PointerEvent, spec: DragSpec, item: HTMLElement, apply: (o
  * (querySelectorAll + a closest() per child) is pure waste when only the
  * geometry moves.
  */
-function collectContainers(root: HTMLElement, spec: DragSpec): SlotContainer[] {
+function collectContainers(root: HTMLElement, spec: DragSpec): Map<HTMLElement, SlotContainer> {
 	const { kind, fromPath } = spec;
 	const wanted = kind === "group" || kind === "region" ? "group" : kind;
 	const fromKey = fromPath.join(".");
-	const containers: SlotContainer[] = [];
+	const containers = new Map<HTMLElement, SlotContainer>();
 	// Regions and groups can move BETWEEN blocks (their serialization rides
 	// the drag) — sweep every block in the same editor pane. Numeric paths
 	// collide across blocks, so subtree/no-op exclusions stay source-scoped.
@@ -433,18 +429,16 @@ function collectContainers(root: HTMLElement, spec: DragSpec): SlotContainer[] {
 			const kids = Array.from(el.querySelectorAll<HTMLElement>(":scope [data-mica-idx]"))
 				.filter((k) => k.parentElement?.closest("[data-mica-container]") === el)
 				.map((k) => ({ el: k, idx: Number(k.dataset.micaIdx ?? "0") }));
-			containers.push({
+			containers.set(el, {
 				el,
 				rootEl,
 				parentPath,
 				len: Number(el.dataset.len ?? "0"),
-				horizontal: el.dataset.axis === "x",
 				depth: parentPath.length,
 				kids,
-				left: 0,
-				top: 0,
-				right: 0,
-				bottom: 0,
+				columns: kind === "cell" ? collectCellColumns(kids, Number(el.dataset.cols)) : undefined,
+				visible: new DOMRectReadOnly(),
+				limit: new DOMRectReadOnly(),
 			});
 		}
 	}
@@ -454,24 +448,21 @@ function collectContainers(root: HTMLElement, spec: DragSpec): SlotContainer[] {
 /** Capture compatible regions from the source block only. Cross-block targets
  * remain ordinary move destinations until the multi-block combine contract is
  * deliberately defined. */
-function collectCombineTargets(root: HTMLElement, source: HTMLElement, spec: DragSpec): CombineCandidate[] {
+function collectCombineTargets(
+	root: HTMLElement,
+	source: HTMLElement,
+	spec: DragSpec,
+): Map<HTMLElement, CombineCandidate> {
 	const sourceSpec = spec.combine;
-	if (!sourceSpec) return [];
-	const targets: CombineCandidate[] = [];
+	const targets = new Map<HTMLElement, CombineCandidate>();
+	if (!sourceSpec) return targets;
 	for (const el of Array.from(root.querySelectorAll<CombineTargetElement>(".mica-region"))) {
 		if (el === source || el.closest(".mica") !== root) continue;
 		const target = el.micaCombine;
 		// Kinds may differ: the drop simply asks for a mixed merge, exactly as the
 		// menu does. Refusing unlike kinds here is what made a callout undroppable.
 		if (!target || sameCombineRegion(sourceSpec, target)) continue;
-		targets.push({
-			el,
-			spec: { ...target, path: [...target.path] },
-			left: 0,
-			top: 0,
-			right: 0,
-			bottom: 0,
-		});
+		targets.set(el, { el, spec: { ...target, path: [...target.path] } });
 	}
 	return targets;
 }
@@ -485,502 +476,516 @@ function sameCombineRegion(a: CombineSpec, b: CombineSpec): boolean {
 	);
 }
 
-function refreshCombineTarget(candidate: CombineCandidate): void {
-	const rect = candidate.el.getBoundingClientRect();
-	candidate.left = rect.left;
-	candidate.top = rect.top;
-	candidate.right = rect.right;
-	candidate.bottom = rect.bottom;
+interface MeasuredKid {
+	idx: number;
+	raw: DOMRectReadOnly;
+	visible: DOMRectReadOnly;
 }
 
-function refreshCombineTargets(candidates: readonly CombineCandidate[]): void {
-	for (const candidate of candidates) refreshCombineTarget(candidate);
+function hasArea(box: DOMRectReadOnly): boolean {
+	return box.width > 0 && box.height > 0;
 }
 
-/**
- * Insertion slots for the dragged kind, from live DOM geometry.
- *
- * Slot philosophy (v2): you drop where you POINT. Slots belong to the
- * container under the pointer only — no cross-container magnetism. Grids get
- * COLUMN semantics: cells cluster into columns by geometry, and the slots are
- * the gaps of the column you're hovering, so dragging inside a column
- * reorders that column and crossing into another column is an explicit,
- * visible act. Indicators span the full gap they represent.
- */
-function computeSlots(cached: SlotContainer[], spec: DragSpec, sourceRoot: HTMLElement): Slot[] {
-	const { kind, fromPath } = spec;
+/** A visible neighbor may expose its clipped edge, not a gap past a hidden
+ * neighbor. Preserve the original index/column even where the line clamps. */
+function addGap(
+	slots: Slot[],
+	container: SlotContainer,
+	index: number,
+	view: DOMRectReadOnly,
+	xAxis: boolean,
+	position: number,
+	before?: MeasuredKid,
+	after?: MeasuredKid,
+	col?: Slot["col"],
+): void {
+	const low = xAxis ? view.left : view.top;
+	const high = xAxis ? view.right : view.bottom;
+	const touches = (kid: MeasuredKid | undefined, edge: number): boolean =>
+		!!kid &&
+		hasArea(kid.visible) &&
+		(xAxis
+			? edge >= kid.visible.left && edge <= kid.visible.right
+			: edge >= kid.visible.top && edge <= kid.visible.bottom);
+	if ((!before || !hasArea(before.visible)) && (!after || !hasArea(after.visible))) return;
+	// Existing insertion padding may put the first/last natural gap a few
+	// pixels beyond its container even without clipping. This small allowance
+	// moves that line inside; it cannot admit a pointer outside a hard clip.
+	if (position < low - 5 && !touches(before, low) && !touches(after, low)) return;
+	if (position > high + 5 && !touches(before, high) && !touches(after, high)) return;
+
+	const thickness = Math.min(MARKER_PX, high - low);
+	const center = Math.max(low + thickness / 2, Math.min(position, high - thickness / 2));
+	const cx = xAxis ? center : view.left + view.width / 2;
+	const cy = xAxis ? view.top + view.height / 2 : center;
+	const w = xAxis ? thickness : view.width;
+	const h = xAxis ? view.height : thickness;
+	if (w <= 0 || h <= 0) return;
+	slots.push({ container, index, into: false, x: cx - w / 2, y: cy - h / 2, w, h, cx, cy, col });
+}
+
+/** Vertical content lines are inset; horizontal tab lines span the rail. */
+function insetAcross(view: DOMRectReadOnly): DOMRectReadOnly {
+	const inset = Math.min(4, view.width / 5);
+	return new DOMRectReadOnly(view.left + inset, view.top, view.width - inset * 2, view.height);
+}
+
+function addTabGaps(slots: Slot[], entry: SlotContainer, kids: readonly MeasuredKid[]): void {
+	const row = entry.el.dataset.axis === "x";
+	const rtl = row && entry.el.win.getComputedStyle(entry.el).direction === "rtl";
+	const view = row ? entry.visible : insetAcross(entry.visible);
+	const leading = (kid: MeasuredKid): number => (row ? (rtl ? kid.raw.right : kid.raw.left) : kid.raw.top);
+	const trailing = (kid: MeasuredKid): number => (row ? (rtl ? kid.raw.left : kid.raw.right) : kid.raw.bottom);
+	const low = row ? view.left : view.top;
+	const high = row ? view.right : view.bottom;
+	let before: MeasuredKid | undefined;
+	for (const after of kids) {
+		const to = leading(after);
+		let place = to;
+		if (before) {
+			const from = trailing(before);
+			place = (from + to) / 2;
+			// The clip can end inside a real gap while its midpoint is hidden.
+			// Use the reachable part without changing its raw insertion index.
+			const start = Math.max(low, Math.min(from, to));
+			const end = Math.min(high, Math.max(from, to));
+			if (start < end && (rtl ? to < from : from < to)) place = Math.max(start, Math.min(place, end));
+		}
+		addGap(slots, entry, after.idx, view, row, place, before, after);
+		before = after;
+	}
+	if (before) addGap(slots, entry, entry.len, view, row, trailing(before), before);
+}
+
+/** Match the reducer's row-major order once. Theme offsets, scroll and
+ * clipping change the gap geometry, not which neighbors will be shifted. */
+function collectCellColumns(kids: SlotContainer["kids"], tracks: number) {
+	const columns = new Map<number, { positions: number[]; members: Set<number> }>();
+	if (!Number.isSafeInteger(tracks) || tracks < 1) return [];
+	for (const [position, { idx }] of kids.entries()) {
+		const band = idx % tracks;
+		let column = columns.get(band);
+		if (!column) {
+			column = { positions: [], members: new Set() };
+			columns.set(band, column);
+		}
+		column.positions.push(position);
+		column.members.add(idx);
+	}
+	return [...columns.values()];
+}
+
+function addCellGaps(slots: Slot[], entry: SlotContainer, kids: readonly MeasuredKid[]): void {
+	if (kids.length !== entry.len) return;
+	for (const { positions, members } of entry.columns ?? []) {
+		const column = positions.map((position) => kids[position]);
+		column.sort((a, b) => a.raw.top - b.raw.top);
+		let left = Infinity;
+		let right = -Infinity;
+		for (const cell of column) {
+			left = Math.min(left, cell.raw.left);
+			right = Math.max(right, cell.raw.right);
+		}
+		const view = entry.visible;
+		left = Math.max(left, view.left);
+		right = Math.min(right, view.right);
+		if (right <= left) continue;
+		const band = new DOMRectReadOnly(left, view.top, right - left, view.height);
+		let before: MeasuredKid | undefined;
+		for (const after of column) {
+			const place = before ? (before.raw.bottom + after.raw.top) / 2 : after.raw.top - 5;
+			addGap(slots, entry, after.idx, band, false, place, before, after, {
+				up: after.idx,
+				down: before?.idx,
+				members,
+			});
+			before = after;
+		}
+		if (before)
+			addGap(slots, entry, before.idx + 1, band, false, before.raw.bottom + 5, before, undefined, {
+				down: before.idx,
+				members,
+			});
+	}
+}
+
+function addContentGaps(slots: Slot[], entry: SlotContainer, kids: readonly MeasuredKid[], raw: DOMRectReadOnly): void {
+	// Content gaps and their children share the receiver's client clip.
+	// The outer border-box remains the pointer owner, not the marker bounds.
+	const view = intersect(insetAcross(entry.visible), entry.limit);
+	let before: MeasuredKid | undefined;
+	for (const after of kids) {
+		const place = before ? (before.raw.bottom + after.raw.top) / 2 : after.raw.top - 2;
+		addGap(slots, entry, after.idx, view, false, place, before, after);
+		before = after;
+	}
+	// A stretched cell's append line sits below its existing content, not
+	// through it. Clipping cannot move the append slot past a hidden tail.
+	if (before) {
+		const end = before.raw.bottom < raw.bottom - 16 ? raw.bottom - 6.5 : before.raw.bottom + 0.5;
+		addGap(slots, entry, entry.len, view, false, end, before);
+	}
+}
+
+function computeSlots(d: ActiveDrag): Slot[] {
+	const { spec, geometry } = d;
 	const slots: Slot[] = [];
-	const fromKey = fromPath.join(".");
-	const fromParentKey = fromPath.slice(0, -1).join(".");
-	const fromIdx = fromPath[fromPath.length - 1] ?? -1;
-
-	/** Drop the slots that would be NO-OPS — an indicator must never promise a
-	 *  move that changes nothing (the gaps hugging the dragged item itself). */
+	const fromKey = spec.fromPath.join(".");
+	const fromParentKey = spec.fromPath.slice(0, -1).join(".");
+	const fromIdx = spec.fromPath.at(-1) ?? -1;
 	const isNoop = (s: Slot): boolean => {
-		if (spec.virtualSplice) return false; // leaving the parent is always a real move
-		if (s.container.rootEl !== sourceRoot) return false; // other block: never a no-op
-		const pk = s.parentPath.join(".");
-		if (spec.region) {
-			return pk === fromKey && s.index >= spec.region.start && s.index <= spec.region.end;
-		}
-		if (pk !== fromParentKey) return false;
-		// Same-column gaps hugging the dragged cell (column semantics).
-		if (s.col?.members.has(fromIdx)) {
-			return s.col.up === fromIdx || s.col.down === fromIdx;
-		}
+		if (spec.virtualSplice || s.container.rootEl !== d.sourceRoot) return false;
+		const parent = s.container.parentPath.join(".");
+		if (spec.region) return parent === fromKey && s.index >= spec.region.start && s.index <= spec.region.end;
+		if (parent !== fromParentKey) return false;
+		if (s.col?.members.has(fromIdx)) return s.col.up === fromIdx || s.col.down === fromIdx;
 		return s.index === fromIdx || s.index === fromIdx + 1;
 	};
-
-	for (const entry of cached) {
-		const { parentPath, len, kids } = entry;
-		const rect = entry.el.getBoundingClientRect();
-		entry.left = rect.left;
-		entry.top = rect.top;
-		entry.right = rect.right;
-		entry.bottom = rect.bottom;
-		if (rect.width === 0 || rect.height === 0) continue; // hidden panel
-		const container = entry;
-
-		if (!kids.length) {
-			// Empty container: one "into" slot covering it.
+	for (const entry of d.containers.values()) {
+		entry.visible = geometry.visible(entry.el, spec.kind === "tab");
+		entry.limit = geometry.limit(entry.el);
+		if (!hasArea(entry.visible)) continue;
+		if (entry.kids.length === 0) {
+			const view = entry.visible;
+			const mx = Math.min(4, view.width / 5);
+			const my = Math.min(4, view.height / 5);
 			slots.push({
-				parentPath,
-				index: len,
-				x: rect.left + 4,
-				y: rect.top + 4,
-				w: rect.width - 8,
-				h: rect.height - 8,
-				cx: rect.left + rect.width / 2,
-				cy: rect.top + rect.height / 2,
-				container,
+				container: entry,
+				index: entry.len,
+				into: true,
+				x: view.left + mx,
+				y: view.top + my,
+				w: view.width - 2 * mx,
+				h: view.height - 2 * my,
+				cx: view.left + view.width / 2,
+				cy: view.top + view.height / 2,
 			});
 			continue;
 		}
-
-		if (entry.horizontal && kind === "cell") {
-			// GRID: column-band semantics. Cluster cells into columns by x-centre.
-			type K = { el: HTMLElement; idx: number; r: DOMRect };
-			const cells: K[] = kids.map((k) => ({
-				el: k.el,
-				idx: k.idx,
-				r: k.el.getBoundingClientRect(),
-			}));
-			const columns = new Map<number, K[]>();
-			for (const c of cells) {
-				const cx = c.r.left + c.r.width / 2;
-				let key = -1;
-				for (const existing of columns.keys()) {
-					if (Math.abs(existing - cx) < Math.max(40, c.r.width * 0.5)) {
-						key = existing;
-						break;
-					}
-				}
-				if (key < 0) key = cx;
-				const list = columns.get(key) ?? [];
-				list.push(c);
-				columns.set(key, list);
-			}
-			for (const list of columns.values()) {
-				list.sort((a, b) => a.r.top - b.r.top);
-				let colLeft = Number.POSITIVE_INFINITY;
-				let colWidth = 0;
-				const members = new Set<number>();
-				for (const cell of list) {
-					colLeft = Math.min(colLeft, cell.r.left);
-					colWidth = Math.max(colWidth, cell.r.width);
-					members.add(cell.idx);
-				}
-				// Before each cell in the column…
-				for (let i = 0; i < list.length; i++) {
-					const gapTop = i === 0 ? list[i].r.top - 5 : (list[i - 1].r.bottom + list[i].r.top) / 2;
-					slots.push({
-						parentPath,
-						index: list[i].idx,
-						x: colLeft,
-						y: gapTop - 1.5,
-						w: colWidth,
-						h: 3,
-						cx: colLeft + colWidth / 2,
-						cy: gapTop,
-						container,
-						col: { up: list[i].idx, down: i > 0 ? list[i - 1].idx : undefined, members },
-					});
-				}
-				// …and after the last one.
-				const last = list[list.length - 1];
-				slots.push({
-					parentPath,
-					index: last.idx + 1,
-					x: colLeft,
-					y: last.r.bottom + 3.5,
-					w: colWidth,
-					h: 3,
-					cx: colLeft + colWidth / 2,
-					cy: last.r.bottom + 5,
-					container,
-					col: { down: last.idx, members },
-				});
-			}
-			continue;
-		}
-
-		const horizontal = entry.horizontal;
-		let prevEdge: number | null = null;
-		for (const kid of kids) {
-			const idx = kid.idx;
-			const r = kid.el.getBoundingClientRect();
-			if (horizontal) {
-				// Centre the line in the gap between siblings, so it reads as
-				// "between A and B" — never as pointing at either one.
-				const gx = prevEdge === null ? r.left - 2 : (prevEdge + r.left) / 2;
-				slots.push({
-					parentPath,
-					index: idx,
-					x: gx - 1.5,
-					y: r.top,
-					w: 3,
-					h: r.height,
-					cx: gx,
-					cy: r.top + r.height / 2,
-					container,
-				});
-				prevEdge = r.right;
-			} else {
-				const gy = prevEdge === null ? r.top - 2 : (prevEdge + r.top) / 2;
-				slots.push({
-					parentPath,
-					index: idx,
-					x: rect.left + 4,
-					y: gy - 1.5,
-					w: rect.width - 8,
-					h: 3,
-					cx: rect.left + rect.width / 2,
-					cy: gy,
-					container,
-				});
-				prevEdge = r.bottom;
-			}
-		}
-		// Append slot after the last child.
-		const last = kids[kids.length - 1];
-		const r = last.el.getBoundingClientRect();
-		// A horizontally scrolling tab strip may clip the last chip. Keep the
-		// append target on its visible trailing edge so a drag can still move a
-		// tab to the end without pointing through the sticky group controls.
-		const lastIntersectsViewport = r.right > rect.left && r.left < rect.right;
-		const appendX = lastIntersectsViewport ? Math.min(r.right, rect.right - 2) : r.right;
-		slots.push(
-			horizontal
-				? {
-						parentPath,
-						index: len,
-						x: appendX - 1,
-						y: r.top,
-						w: 3,
-						h: r.height,
-						cx: appendX,
-						cy: r.top + r.height / 2,
-						container,
-					}
-				: (() => {
-						// A stretched container (grid cell) can be much taller than
-						// its content; a line hugging the content reads as "cutting
-						// into the cell". Sit at the container's bottom edge instead.
-						const gy = r.bottom < rect.bottom - 16 ? rect.bottom - 8 : r.bottom - 1;
-						return {
-							parentPath,
-							index: len,
-							x: rect.left + 4,
-							y: gy,
-							w: rect.width - 8,
-							h: 3,
-							cx: rect.left + rect.width / 2,
-							cy: gy + 1.5,
-							container,
-						};
-					})(),
-		);
+		const kids = entry.kids.map(({ idx, el }) => ({ idx, raw: geometry.raw(el), visible: geometry.visible(el) }));
+		if (spec.kind === "tab") addTabGaps(slots, entry, kids);
+		else if (spec.kind === "cell") addCellGaps(slots, entry, kids);
+		else addContentGaps(slots, entry, kids, geometry.raw(entry.el));
 	}
-	return slots.filter((s) => !isNoop(s));
+	return slots.filter((slot) => !isNoop(slot));
 }
 
-function dragMove(e: PointerEvent): void {
+function hitPoint(d: ActiveDrag): Element | null {
+	return d.source.ownerDocument.elementFromPoint(d.pointerX, d.pointerY);
+}
+
+function nearestSlot(d: ActiveDrag, hit: Element | null): Slot | null {
+	const { pointerX: x, pointerY: y } = d;
+	if (!hit || (d.source.contains(hit) && containsPoint(d.home, x, y))) return null;
+	// Use actual nesting, not a global comparison of CST depths: two blocks
+	// can share coordinates, and a clipped or overlaid child cannot win.
+	let owner: SlotContainer | undefined;
+	for (let node: Element | null = hit; node; node = node.parentElement) {
+		const container = node.instanceOf(HTMLElement) ? d.containers.get(node) : undefined;
+		if (container && containsPoint(container.visible, x, y)) {
+			owner = container;
+			break;
+		}
+	}
+	if (!owner && d.spec.kind === "tab") return null; // no forgiveness into rail tools
+	const root = hit.closest(".mica");
+	let best: Slot | null = null;
+	let bestBandDistance = Infinity;
+	let bestDist = Infinity;
+	for (const slot of d.slots) {
+		const entry = slot.container;
+		if (
+			owner
+				? entry !== owner
+				: entry.rootEl !== root ||
+					!entry.el.parentElement?.contains(hit) ||
+					containsPoint(entry.visible, x, y) || // same coordinates, but something else owns the hit
+					!containsPoint(entry.limit, x, y) ||
+					!containsPoint(entry.visible, x, y, GUTTER_PX)
+		)
+			continue;
+		if (best && entry.depth < best.container.depth) continue;
+		const dx = x - slot.cx;
+		const dy = y - slot.cy;
+		// Rank grid columns by their visible edges first. A narrow neighbor's
+		// center can be closer even while the pointer is inside the wide cell.
+		const bandDistance = slot.col ? Math.max(0, slot.x - x, x - (slot.x + slot.w)) : 0;
+		const dist = dx * dx + dy * dy;
+		if (
+			!best ||
+			entry.depth > best.container.depth ||
+			bandDistance < bestBandDistance ||
+			(bandDistance === bestBandDistance && dist < bestDist)
+		) {
+			best = slot;
+			bestBandDistance = bandDistance;
+			bestDist = dist;
+		}
+	}
+	return best;
+}
+
+function measureDrag(d: ActiveDrag): void {
+	d.geometry.reset();
+	d.home = d.geometry.visible(d.source);
+	d.slots = computeSlots(d);
+}
+
+function invalidateDrag(d: ActiveDrag): void {
+	if (active !== d) return;
+	d.dirty = true;
+	requestDragFrame(d);
+}
+
+function requestDragFrame(d: ActiveDrag): void {
+	if (d.frame !== null) return;
+	d.frame = d.source.win.requestAnimationFrame(() => {
+		d.frame = null;
+		if (active !== d) return;
+		if (!d.source.isConnected) {
+			finishDrag(d, null);
+			return;
+		}
+		let moved = false;
+		let stopped = false;
+		if (d.scrollDelta !== 0 && d.scroller) {
+			const before = d.scroller.scrollTop;
+			d.scroller.scrollTop += d.scrollDelta;
+			moved = d.scroller.scrollTop !== before;
+			if (!moved) {
+				d.scrollDelta = 0;
+				stopped = true;
+			}
+		}
+		if (d.dirty || moved) {
+			d.dirty = false;
+			measureDrag(d);
+			presentDrag(d, true);
+		} else if (stopped) presentDrag(d, false);
+		if (d.scrollDelta !== 0) requestDragFrame(d);
+	});
+}
+
+/** Resize callbacks must not reveal the selected tab and undo a held pan. */
+export function refreshTabDrag(rail: HTMLElement): boolean {
 	const d = active;
-	if (!d) return;
+	if (!d || !d.springScope.contains(rail)) return false;
+	invalidateDrag(d);
+	return true;
+}
+
+function dragMove(d: ActiveDrag, e: PointerEvent): void {
+	if (!d.source.isConnected) {
+		finishDrag(d, null);
+		return;
+	}
 	d.pointerX = e.clientX;
 	d.pointerY = e.clientY;
+	const margin = 48;
+	const speed = (edgeDist: number): number => Math.ceil(((margin - edgeDist) / margin) * 14);
+	const viewport = d.scroller ? d.geometry.visible(d.scroller, true) : null;
+	d.scrollDelta = !viewport
+		? 0
+		: e.clientY < viewport.top + margin
+			? -speed(e.clientY - viewport.top)
+			: e.clientY > viewport.bottom - margin
+				? speed(viewport.bottom - e.clientY)
+				: 0;
+	if (d.scrollDelta !== 0) requestDragFrame(d);
+	presentDrag(d, false);
 	d.ghost.style.transform = `translate(${e.clientX - d.offsetX}px, ${e.clientY - d.offsetY}px)`;
+}
 
-	// You drop where you point: only slots of containers the pointer is inside
-	// (12px of forgiveness), and when containers nest, the DEEPEST one wins.
-	// One pass: a deeper hit resets the running best (this fires per
-	// pointermove — no throwaway candidate arrays).
-	const M = 12;
-	// The deepest container under the pointer — measured over ALL containers,
-	// slotted or not. If IT offers no valid slot (e.g. a sole section dragged
-	// within its own tab), show NOTHING rather than bubbling to an ancestor:
-	// a two-pixel drag must never pop content out to the block root.
-	// STRICT bounds here (no ±M): forgiveness widens where you may drop,
-	// it must never widen where dropping is denied — a point just below a
-	// group belongs to the parent, not to the group's body.
-	let deepestUnder = -1;
-	for (const c of d.containers) {
-		if (c.depth <= deepestUnder) continue;
-		if (
-			c.right > c.left &&
-			c.bottom > c.top &&
-			e.clientX >= c.left &&
-			e.clientX <= c.right &&
-			e.clientY >= c.top &&
-			e.clientY <= c.bottom
-		)
-			deepestUnder = c.depth;
-	}
-	// Home zone: inside the item's own starting bounds the drag is inert —
-	// leaving the item is what expresses intent to move it.
-	const home = d.home;
-	const inHome =
-		e.clientX >= home.left && e.clientX <= home.right && e.clientY >= home.top && e.clientY <= home.bottom;
-	let best: Slot | null = null;
-	let bestDist = Number.POSITIVE_INFINITY;
-	let bestDepth = -1;
-	if (!inHome)
-		for (const s of d.slots) {
-			const c = s.container;
-			if (e.clientX < c.left - M || e.clientX > c.right + M || e.clientY < c.top - M || e.clientY > c.bottom + M)
-				continue;
-			if (c.depth < deepestUnder) continue;
-			if (c.depth < bestDepth) continue;
-			if (c.depth > bestDepth) {
-				bestDepth = c.depth;
-				best = null;
-				bestDist = Number.POSITIVE_INFINITY;
-			}
-			const dist = Math.hypot(e.clientX - s.cx, e.clientY - s.cy);
-			if (dist < bestDist) {
-				best = s;
-				bestDist = dist;
-			}
+function springAt(d: ActiveDrag, hit: Element | null): SpringTarget | null {
+	const chip = hit?.closest<HTMLElement>(".mica-tab-chip");
+	const target = chip && d.springChips.get(chip);
+	if (!target || target.button.classList.contains("is-active")) return null;
+	return containsPoint(d.geometry.visible(target.el), d.pointerX, d.pointerY) ? target : null;
+}
+
+function combineAt(d: ActiveDrag, hit: Element | null): CombineCandidate | null {
+	const el = hit?.closest<HTMLElement>(".mica-region");
+	const candidate = el && d.combineTargets.get(el);
+	if (!candidate) return null;
+	const visible = d.geometry.visible(candidate.el);
+	const raw = d.geometry.raw(candidate.el);
+	const x = d.pointerX;
+	const y = d.pointerY;
+	if (!containsPoint(visible, x, y)) return null;
+	// Clipping doesn't turn a region's move-only edge into a combine target.
+	const insetX = Math.min(24, Math.max(6, raw.width * 0.18));
+	const insetY = Math.min(20, Math.max(6, raw.height * 0.18));
+	return x >= raw.left + insetX && x <= raw.right - insetX && y >= raw.top + insetY && y <= raw.bottom - insetY
+		? candidate
+		: null;
+}
+
+function presentDrag(d: ActiveDrag, moved: boolean): void {
+	// One actual hit is shared by the gap, spring and combine interpretations.
+	const hit = hitPoint(d);
+	const slot = nearestSlot(d, hit);
+	const spring = springAt(d, hit);
+	const combine = d.scrollDelta !== 0 || spring ? null : combineAt(d, hit);
+	if (moved) clearCombineIntent(d);
+	updateSpring(d, spring);
+	updateCombine(d, combine);
+	paintDropIndicator(d, slot);
+}
+
+function clearSpring(d: ActiveDrag): void {
+	if (d.springTimer !== null) d.source.win.clearTimeout(d.springTimer);
+	d.springTimer = null;
+	d.springTarget?.el.removeClass("mica-spring-pending");
+	d.springTarget = null;
+}
+
+function updateSpring(d: ActiveDrag, target: SpringTarget | null): void {
+	if (target === d.springTarget) return;
+	clearSpring(d);
+	if (!target) return;
+	d.springTarget = target;
+	target.el.addClass("mica-spring-pending");
+	d.springTimer = d.source.win.setTimeout(() => {
+		if (active !== d || d.springTarget !== target) return;
+		clearSpring(d);
+		// Native scrolling/layout can precede its queued event. Recheck the
+		// live hit, not only the timer's originally armed candidate.
+		measureDrag(d);
+		if (d.source.isConnected && springAt(d, hitPoint(d)) === target) {
+			clearCombineIntent(d);
+			target.button.click();
+			measureDrag(d);
 		}
-	d.current = best;
-
-	// Tab switching and auto-scroll can move every target. Both cancel an
-	// in-flight dwell; a stationary pointer must observe one stable target for
-	// the complete interval before combine becomes ready.
-	springLoad(e);
-	const scrolling = autoScroll(e);
-	updateCombineIntent(d, e.clientX, e.clientY, scrolling || d.springTarget !== null);
-	paintDropIndicator(d);
-
-	// Content drags (regions, groups): outline the receiving container so an
-	// indicator INSIDE a cell can't be confused with a gap BETWEEN cells.
-	// An INTO-box or combine target already outlines the destination — never both.
-	const isInto = Boolean(best && best.w > 8 && best.h > 8);
-	const wantMark =
-		!d.combineReady && (d.spec.kind === "region" || d.spec.kind === "group") && best && !isInto
-			? best.container.el
-			: null;
-	if (d.markedEl !== wantMark) {
-		d.markedEl?.removeClass("mica-drop-inside");
-		wantMark?.addClass("mica-drop-inside");
-		d.markedEl = wantMark;
-	}
-}
-
-/** The central part of a region is combine territory; its edge band remains a
- * conventional before/after move target. Choose the smallest containing box
- * so a future nested visual cannot steal its descendant's dwell. */
-function combineCandidateAt(d: ActiveDrag, x: number, y: number): CombineCandidate | null {
-	let found: CombineCandidate | null = null;
-	let foundArea = Number.POSITIVE_INFINITY;
-	for (const candidate of d.combineTargets) {
-		if (!candidate.el.isConnected) continue;
-		const width = candidate.right - candidate.left;
-		const height = candidate.bottom - candidate.top;
-		if (width <= 0 || height <= 0) continue;
-		const insetX = Math.min(24, Math.max(6, width * 0.18));
-		const insetY = Math.min(20, Math.max(6, height * 0.18));
-		if (
-			x < candidate.left + insetX ||
-			x > candidate.right - insetX ||
-			y < candidate.top + insetY ||
-			y > candidate.bottom - insetY
-		)
-			continue;
-		const area = width * height;
-		if (area < foundArea) {
-			found = candidate;
-			foundArea = area;
-		}
-	}
-	return found;
-}
-
-function updateCombineIntent(d: ActiveDrag, x: number, y: number, blocked: boolean): void {
-	if (!d.spec.combine || blocked) {
-		clearCombineIntent(d);
-		return;
-	}
-	const candidate = combineCandidateAt(d, x, y);
-	if (!candidate) {
-		clearCombineIntent(d);
-		return;
-	}
-	const same = d.combineArmed === candidate;
-	const stationary = Math.hypot(x - d.combineX, y - d.combineY) <= COMBINE_STATIONARY_PX;
-	if (same && stationary) return;
-
-	clearCombineIntent(d);
-	d.combineArmed = candidate;
-	d.combineX = x;
-	d.combineY = y;
-	candidate.el.addClass("mica-combine-arming");
-	d.combineTimer = window.setTimeout(() => promoteCombine(d, candidate), COMBINE_DWELL_MS);
-}
-
-function promoteCombine(d: ActiveDrag, candidate: CombineCandidate): void {
-	d.combineTimer = null;
-	if (active !== d || d.combineArmed !== candidate) return;
-	if (d.scrollRaf !== null || d.springTarget !== null) {
-		clearCombineIntent(d);
-		paintDropIndicator(d);
-		return;
-	}
-	refreshCombineTarget(candidate);
-	const stillCentral = combineCandidateAt(d, d.pointerX, d.pointerY) === candidate;
-	const stillStationary = Math.hypot(d.pointerX - d.combineX, d.pointerY - d.combineY) <= COMBINE_STATIONARY_PX;
-	if (!d.sourceRoot.isConnected || !candidate.el.isConnected || !stillCentral || !stillStationary) {
-		clearCombineIntent(d);
-		paintDropIndicator(d);
-		return;
-	}
-	candidate.el.removeClass("mica-combine-arming");
-	candidate.el.addClass("mica-combine-ready");
-	d.combineReady = candidate;
-	paintDropIndicator(d);
-	d.markedEl?.removeClass("mica-drop-inside");
-	d.markedEl = null;
+		if (active === d) presentDrag(d, true);
+	}, SPRING_LOAD_DELAY_MS);
 }
 
 function clearCombineIntent(d: ActiveDrag): void {
-	if (d.combineTimer !== null) window.clearTimeout(d.combineTimer);
+	if (d.combineTimer !== null) d.source.win.clearTimeout(d.combineTimer);
 	d.combineTimer = null;
 	d.combineArmed?.el.removeClass("mica-combine-arming");
 	d.combineReady?.el.removeClass("mica-combine-ready");
 	d.combineArmed = null;
 	d.combineReady = null;
-	d.indicator.removeClass("is-combine-ready");
 }
 
-function paintDropIndicator(d: ActiveDrag): void {
-	const ready = d.combineReady;
-	if (ready) {
-		d.indicator.setCssStyles({ display: "block" });
-		d.indicator.style.transform = `translate(${ready.left}px, ${ready.top}px)`;
-		d.indicator.style.width = `${Math.max(0, ready.right - ready.left)}px`;
-		d.indicator.style.height = `${Math.max(0, ready.bottom - ready.top)}px`;
-		d.indicator.removeClass("is-into");
-		d.indicator.addClass("is-combine-ready");
-		return;
-	}
+function combineIsStationary(d: ActiveDrag): boolean {
+	return Math.hypot(d.pointerX - d.combineX, d.pointerY - d.combineY) <= COMBINE_STATIONARY_PX;
+}
 
-	d.indicator.removeClass("is-combine-ready");
-	const slot = d.current;
-	if (!slot) {
+function updateCombine(d: ActiveDrag, candidate: CombineCandidate | null): void {
+	if (candidate === d.combineArmed && combineIsStationary(d)) return;
+	clearCombineIntent(d);
+	if (!candidate) return;
+	d.combineArmed = candidate;
+	d.combineX = d.pointerX;
+	d.combineY = d.pointerY;
+	candidate.el.addClass("mica-combine-arming");
+	d.combineTimer = d.source.win.setTimeout(() => {
+		if (active !== d || d.combineArmed !== candidate) return;
+		d.combineTimer = null;
+		measureDrag(d);
+		const hit = hitPoint(d);
+		if (
+			d.dirty ||
+			d.scrollDelta !== 0 ||
+			springAt(d, hit) ||
+			!d.source.isConnected ||
+			combineAt(d, hit) !== candidate ||
+			!combineIsStationary(d)
+		) {
+			clearCombineIntent(d);
+			presentDrag(d, false);
+			return;
+		}
+		candidate.el.removeClass("mica-combine-arming");
+		candidate.el.addClass("mica-combine-ready");
+		d.combineReady = candidate;
+		paintDropIndicator(d, nearestSlot(d, hit));
+	}, COMBINE_DWELL_MS);
+}
+
+function paintDropIndicator(d: ActiveDrag, slot: Slot | null): void {
+	const ready = d.combineReady;
+	const offer: DropOffer | null = ready
+		? { kind: "combine", candidate: ready }
+		: slot
+			? { kind: "slot", slot }
+			: null;
+	const mark =
+		!ready && slot && !slot.into && (d.spec.kind === "region" || d.spec.kind === "group")
+			? slot.container.el
+			: null;
+	if (mark !== d.markedEl) {
+		d.markedEl?.removeClass("mica-drop-inside");
+		mark?.addClass("mica-drop-inside");
+		d.markedEl = mark;
+	}
+	d.advertised = offer;
+	d.indicator.toggleClass("is-combine-ready", ready !== null);
+	d.indicator.toggleClass("is-into", !ready && !!slot?.into);
+	if (!offer) {
 		d.indicator.setCssStyles({ display: "none" });
 		return;
 	}
+	const box =
+		offer.kind === "combine"
+			? d.geometry.visible(offer.candidate.el)
+			: new DOMRectReadOnly(offer.slot.x, offer.slot.y, offer.slot.w, offer.slot.h);
+	const bounds = offer.kind === "combine" ? d.geometry.limit(offer.candidate.el) : offer.slot.container.visible;
+	// A body-portaled marker's shadow must respect the same boundary.
+	d.indicator.style.clipPath = `inset(${bounds.top - box.top}px ${box.right - bounds.right}px ${box.bottom - bounds.bottom}px ${bounds.left - box.left}px)`;
 	d.indicator.setCssStyles({ display: "block" });
-	d.indicator.style.transform = `translate(${slot.x}px, ${slot.y}px)`;
-	d.indicator.style.width = `${slot.w}px`;
-	d.indicator.style.height = `${slot.h}px`;
-	d.indicator.toggleClass("is-into", slot.w > 8 && slot.h > 8);
+	d.indicator.style.transform = `translate(${box.left}px, ${box.top}px)`;
+	d.indicator.style.width = `${box.width}px`;
+	d.indicator.style.height = `${box.height}px`;
 }
 
-/** Hovering an inactive tab chip for the named delay activates it mid-drag. */
-function springLoad(e: PointerEvent): void {
-	const d = active;
-	if (!d) return;
-	// Tab membership and buttons are captured at gesture start; pointer frames
-	// only perform a bucket lookup against geometry refreshed after layout can
-	// move. This also keeps overlapped narrow/touch chips reachable.
-	const target = springTargetAt(d, e.clientX, e.clientY);
-	if (target === d.springTarget) return;
-	clearCombineIntent(d);
-	if (d.springTimer !== null) window.clearTimeout(d.springTimer);
-	d.springTimer = null;
-	d.springTarget?.el.removeClass("mica-spring-pending");
-	d.springTarget = target;
-	if (!target) return;
-	target.el.addClass("mica-spring-pending");
-	d.springTimer = window.setTimeout(() => {
-		target.el.removeClass("mica-spring-pending");
-		if (!active || active.springTarget !== target) return;
-		active.springTimer = null;
-		clearCombineIntent(active);
-		target.button.click();
-		// The panel switch re-lays-out the block — recompute geometry.
-		active.slots = computeSlots(active.containers, active.spec, active.sourceRoot);
-		active.springTargets = springTargets(active.springChips);
-		active.springTarget = null;
-		refreshCombineTargets(active.combineTargets);
-	}, SPRING_LOAD_DELAY_MS);
+function revalidateOffer(d: ActiveDrag, e: PointerEvent): DropOffer | null {
+	const offer = d.advertised;
+	if (!offer || !d.source.isConnected || !d.sourceRoot.isConnected) return null;
+	d.pointerX = e.clientX;
+	d.pointerY = e.clientY;
+	measureDrag(d);
+	const hit = hitPoint(d);
+	if (offer.kind === "combine")
+		return combineIsStationary(d) && !springAt(d, hit) && combineAt(d, hit) === offer.candidate ? offer : null;
+
+	const fresh = nearestSlot(d, hit);
+	const seen = offer.slot;
+	if (!fresh || seen.container !== fresh.container || seen.index !== fresh.index) return null;
+	// A column gap can share a flow index with a structurally different move.
+	return columnMoveTarget(d, seen) === columnMoveTarget(d, fresh) ? offer : null;
 }
 
-/** Scroll the note while dragging near the viewport's top/bottom edge. */
-function autoScroll(e: PointerEvent): boolean {
-	const d = active;
-	if (!d) return false;
-	const scroller = d.scroller;
-	if (!scroller) return false;
-	const margin = 48;
-	const speed = (edgeDist: number): number => Math.ceil(((margin - edgeDist) / margin) * 14);
-	let dy = 0;
-	const r = scroller.getBoundingClientRect();
-	if (e.clientY < r.top + margin) dy = -speed(e.clientY - r.top);
-	else if (e.clientY > r.bottom - margin) dy = speed(r.bottom - e.clientY);
-	if (d.scrollRaf !== null) window.cancelAnimationFrame(d.scrollRaf);
-	d.scrollRaf = null;
-	if (dy !== 0) {
-		clearCombineIntent(d);
-		const step = (): void => {
-			if (active !== d) return;
-			const before = scroller.scrollTop;
-			scroller.scrollTop += dy;
-			// Pinned at an edge: nothing moved, so the slots are already right.
-			if (scroller.scrollTop === before) {
-				d.scrollRaf = null;
-				return;
-			}
-			d.slots = computeSlots(d.containers, d.spec, d.sourceRoot);
-			d.springTargets = springTargets(d.springChips);
-			refreshCombineTargets(d.combineTargets);
-			d.scrollRaf = window.requestAnimationFrame(step);
-		};
-		d.scrollRaf = window.requestAnimationFrame(step);
-		return true;
-	}
-	return false;
+/** Undefined leaves the source column; null is an invalid same-column move. */
+function columnMoveTarget(d: ActiveDrag, slot: Slot): number | null | undefined {
+	const fromIdx = d.spec.fromPath.at(-1) ?? -1;
+	const col = slot.col;
+	if (
+		d.spec.kind !== "cell" ||
+		!col?.members.has(fromIdx) ||
+		slot.container.parentPath.join(".") !== d.spec.fromPath.slice(0, -1).join(".")
+	)
+		return undefined;
+	return (col.up !== undefined && fromIdx > col.up ? col.up : col.down) ?? null;
 }
 
-function finishDrag(commit: boolean): void {
-	const d = active;
-	if (!d) return;
-	const combineTarget =
-		commit && d.combineReady?.el.isConnected && d.sourceRoot.isConnected ? d.combineReady.spec : null;
-	d.springTarget?.el.removeClass("mica-spring-pending");
+function finishDrag(d: ActiveDrag, released: PointerEvent | null): void {
+	if (active !== d) return;
+	const offer = released ? revalidateOffer(d, released) : null;
 	active = null;
-	if (d.springTimer !== null) window.clearTimeout(d.springTimer);
-	if (d.scrollRaf !== null) window.cancelAnimationFrame(d.scrollRaf);
-	d.markedEl?.removeClass("mica-drop-inside");
-	d.markedEl = null;
+	if (d.frame !== null) d.source.win.cancelAnimationFrame(d.frame);
+	clearSpring(d);
 	clearCombineIntent(d);
+	d.markedEl?.removeClass("mica-drop-inside");
 	d.cleanup();
-	if (!commit) return;
-	const apply = (d as ActiveDrag & { apply?: (op: StructOp) => boolean | void }).apply;
+	if (!offer) return;
+	const { apply } = d;
+	const combineTarget = offer.kind === "combine" ? offer.candidate.spec : null;
 	const combineSource = d.spec.combine;
 	if (combineSource && combineTarget) {
-		apply?.({
+		apply({
 			op: "combineRegions",
 			allowMixed: combineNeedsMixed([combineSource.key, combineTarget.key]),
 			sourcePath: combineSource.path,
@@ -994,18 +999,19 @@ function finishDrag(commit: boolean): void {
 		});
 		return;
 	}
-	if (!d.current) return;
+	if (offer.kind !== "slot") return;
+	const slot = offer.slot;
+	const { index, container } = slot;
+	const { parentPath } = container;
 	const vs = d.spec.virtualSplice;
 	const text = materialize(d.spec.text);
 	if (vs && text) {
 		// Nested-callout drag: insert the dedented callout at the target, then
 		// rewrite the source region without it. Same-container inserts shift
 		// the region's indices — adjust by the payload's parsed node count.
-		const targetOp: StructOp = { op: "insertLeaf", path: d.current.parentPath, at: d.current.index, text };
+		const targetOp: StructOp = { op: "insertLeaf", path: parentPath, at: index, text };
 		const sameContainer =
-			d.current.container.rootEl === d.sourceRoot &&
-			d.current.parentPath.join(".") === vs.path.join(".") &&
-			d.current.index <= vs.start;
+			container.rootEl === d.sourceRoot && parentPath.join(".") === vs.path.join(".") && index <= vs.start;
 		const shift = sameContainer ? materializeNumber(vs.insertCount) : 0;
 		const sourceOp: StructOp = {
 			op: "saveRegion",
@@ -1015,19 +1021,19 @@ function finishDrag(commit: boolean): void {
 			expected: vs.expected,
 			text: materialize(vs.without) ?? "",
 		};
-		if (d.current.container.rootEl === d.sourceRoot) {
+		if (container.rootEl === d.sourceRoot) {
 			// Same block: one reducer batch and one document transaction.
 			const host = d.sourceRoot as BlockApplyHost;
 			// Virtual indices may shift, so preserve the existing target-then-source order.
 			host.micaApplyMany?.([targetOp, sourceOp]);
 		} else {
-			applyCrossBlock(d, targetOp, sourceOp);
+			applyCrossBlock(d, container.rootEl, targetOp, sourceOp);
 		}
 		return;
 	}
-	if (d.current.container.rootEl !== d.sourceRoot) {
+	if (container.rootEl !== d.sourceRoot) {
 		if (!text) return;
-		const targetOp: StructOp = { op: "insertLeaf", path: d.current.parentPath, at: d.current.index, text };
+		const targetOp: StructOp = { op: "insertLeaf", path: parentPath, at: index, text };
 		const sourceOp: StructOp = d.spec.region
 			? {
 					op: "saveRegion",
@@ -1038,36 +1044,32 @@ function finishDrag(commit: boolean): void {
 					text: "",
 				}
 			: { op: "deleteNode", path: d.spec.fromPath };
-		applyCrossBlock(d, targetOp, sourceOp);
+		applyCrossBlock(d, container.rootEl, targetOp, sourceOp);
 		return;
 	}
 	if (d.spec.region) {
-		apply?.({
+		apply({
 			op: "moveRegion",
 			path: d.spec.fromPath,
 			start: d.spec.region.start,
 			end: d.spec.region.end,
-			toParent: d.current.parentPath,
-			toIndex: d.current.index,
+			toParent: parentPath,
+			toIndex: index,
 		});
 		return;
 	}
-	const fromIdx = d.spec.fromPath[d.spec.fromPath.length - 1] ?? -1;
-	const fromParent = d.spec.fromPath.slice(0, -1).join(".");
-	const col = d.current.col;
-	if (d.spec.kind === "cell" && col?.members.has(fromIdx) && d.current.parentPath.join(".") === fromParent) {
+	const from = d.spec.fromPath.at(-1) ?? -1;
+	const to = columnMoveTarget(d, slot);
+	if (to !== undefined) {
 		// Same column: bubble within it — the other columns must not move.
-		const to = col.up !== undefined && fromIdx > col.up ? col.up : col.down;
-		if (to !== undefined && to !== fromIdx) {
-			apply?.({ op: "moveCellInColumn", path: d.current.parentPath, from: fromIdx, to });
-		}
+		if (to !== null && to !== from) apply({ op: "moveCellInColumn", path: parentPath, from, to });
 		return;
 	}
-	apply?.({
+	apply({
 		op: "moveNode",
 		from: d.spec.fromPath,
-		toParent: d.current.parentPath,
-		toIndex: d.current.index,
+		toParent: parentPath,
+		toIndex: index,
 	});
 }
 
@@ -1082,10 +1084,9 @@ function materializeNumber(value: number | (() => number)): number {
 /** Cross-block moves inside one editor are reduced against two fresh block
  * CSTs and dispatched together by the target widget. Stable ids and exact
  * whole-block pre-images make a stale drag reject instead of duplicate. */
-function applyCrossBlock(d: ActiveDrag, targetOp: StructOp, sourceOp: StructOp): boolean {
-	if (!d.current) return false;
+function applyCrossBlock(d: ActiveDrag, root: HTMLElement, targetOp: StructOp, sourceOp: StructOp): boolean {
 	const source = d.sourceRoot as BlockApplyHost;
-	const target = d.current.container.rootEl as BlockApplyHost;
+	const target = root as BlockApplyHost;
 	const sourceId = source.dataset.micaBlockId;
 	if (!sourceId || !source.micaContent || !target.micaContent || !target.micaMoveAcross) return false;
 	return target.micaMoveAcross({

@@ -7,16 +7,23 @@
  * Themes and the Style Settings plugin can override any --mica-* variable.
  */
 
-body {
+/* Resolve the same tokens independently on previews even if the active
+ * theme or custom accent is different. Never set Obsidian's own properties. */
+body,
+.mica-theme-card {
 	/* ---- Identity: ONE accent drives chrome + border tints (see below) ---- */
 	--mica-accent: var(--interactive-accent);
 	--mica-tab-fg: var(--text-muted);
 	--mica-tab-fg-active: var(--text-normal);
-	--mica-tab-bg-active: var(--background-primary);
+	--mica-surface: var(--background-primary);
+	--mica-chrome: var(--background-secondary);
+	--mica-tab-bg-active: var(--mica-surface);
 	/* Chrome (tab header + footer) and borders pick up a hint of the accent so a
 	 * theme change retints the whole card from a single variable. */
-	--mica-tab-bg: color-mix(in srgb, var(--mica-accent) 8%, var(--background-secondary));
+	--mica-tab-bg: color-mix(in srgb, var(--mica-accent) 6%, var(--mica-chrome));
 	--mica-border: color-mix(in srgb, var(--mica-accent) 14%, var(--background-modifier-border));
+}
+body {
 	/* Section-combine feedback. Themes may restyle the complete effect without
 	 * replacing structural selectors or relying on Mica's implementation DOM. */
 	--mica-combine-color: var(--mica-accent);
@@ -121,23 +128,48 @@ body {
 	color: var(--text-error);
 }
 
-/* ---------- Themes: each sets the accent; chrome + borders follow ---------- */
-body.mica-theme-slate {
+/* These two palettes have light and dark variants; the host remains the
+ * authority on text, interface fonts, contrast preferences, and accent overrides. */
+:is(body, .mica-theme-card).mica-theme-graphite {
+	--mica-accent: #644d91;
+	--mica-surface: #faf9fc;
+	--mica-chrome: #edeaf2;
+}
+body.theme-dark.mica-theme-graphite,
+.theme-dark .mica-theme-card.mica-theme-graphite {
+	--mica-accent: #c5aae9;
+	--mica-surface: #1e1d21;
+	--mica-chrome: #242329;
+}
+:is(body, .mica-theme-card).mica-theme-paper {
+	--mica-accent: #06645d;
+	--mica-surface: #fcf8f1;
+	--mica-chrome: #f3eee5;
+}
+body.theme-dark.mica-theme-paper,
+.theme-dark .mica-theme-card.mica-theme-paper {
+	--mica-accent: #8ad6c6;
+	--mica-surface: #24241f;
+	--mica-chrome: #302f29;
+}
+
+/* Accent presets retint the existing host surfaces. */
+:is(body, .mica-theme-card).mica-theme-slate {
 	--mica-accent: #5b7cfa;
 }
-body.mica-theme-ocean {
+:is(body, .mica-theme-card).mica-theme-ocean {
 	--mica-accent: #1ca9c9;
 }
-body.mica-theme-forest {
+:is(body, .mica-theme-card).mica-theme-forest {
 	--mica-accent: #3aa675;
 }
-body.mica-theme-sunset {
+:is(body, .mica-theme-card).mica-theme-sunset {
 	--mica-accent: #f0883e;
 }
-body.mica-theme-grape {
+:is(body, .mica-theme-card).mica-theme-grape {
 	--mica-accent: #a371f7;
 }
-body.mica-theme-rose {
+:is(body, .mica-theme-card).mica-theme-rose {
 	--mica-accent: #ec6a9c;
 }
 
@@ -165,7 +197,7 @@ body[data-mica-density="compact"],
 .mica {
 	/* A defined card surface — legible even over a translucent theme, rather
 	 * than floating content on the note/wallpaper background. */
-	background: var(--background-primary);
+	background: var(--mica-surface);
 	border: 1px solid var(--mica-border);
 	border-radius: var(--mica-radius);
 	overflow: hidden;
@@ -186,7 +218,9 @@ body[data-mica-density="compact"],
  * so the sticky strip shares the same visual surface as the scroll row.
  */
 .mica-tab-nav-outer {
+	container: mica-tabs / inline-size;
 	display: flex;
+	flex-wrap: wrap;
 	align-items: stretch;
 	background: var(--mica-tab-bg);
 	border-bottom: 1px solid var(--mica-border);
@@ -199,6 +233,8 @@ body[data-mica-density="compact"],
  */
 .mica-tab-nav {
 	display: flex;
+	padding: 0;
+	margin: 0;
 	flex-wrap: nowrap;
 	align-items: stretch;
 	gap: var(--mica-tab-gap, 6px);
@@ -211,8 +247,7 @@ body[data-mica-density="compact"],
 	scrollbar-color: var(--mica-border) transparent;
 }
 
-/* Sticky strip: never scrolls; holds the hover-revealed group-× at the far
- * right. Invisible at rest (the × fades in on nav hover), so no stray border. */
+/* Keep the switcher and the group tools outside the scrolling rail. */
 .mica-tab-nav-sticky {
 	display: flex;
 	align-items: center;
@@ -247,14 +282,196 @@ body[data-mica-density="compact"],
 	pointer-events: auto;
 }
 
+/* Navigation is a sibling of the scroller, not another chip at its far end.
+ * The number and chevron survive narrow columns and large interface fonts. */
+.mica-tab-switcher.clickable-icon {
+	box-shadow: none;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 4px 7px;
+	min-height: 28px;
+	border-radius: var(--mica-ctrl-radius);
+	margin-inline-start: 4px;
+	background: var(--mica-surface);
+	border: 1px solid var(--mica-border);
+	color: var(--text-normal);
+	font-size: var(--font-ui-small);
+	font-weight: 500;
+	white-space: nowrap;
+	cursor: pointer;
+}
+.mica-tab-switcher.clickable-icon:hover,
+.mica-tab-switcher[aria-expanded="true"] {
+	background: var(--background-modifier-hover);
+	border-color: var(--mica-accent);
+}
+.mica-tab-count,
+.mica-tab-number {
+	font-variant-numeric: tabular-nums;
+	color: var(--text-muted);
+}
+.mica-tab-chevron {
+	display: inline-flex;
+}
+.mica-tab-switcher:focus-visible,
+.mica-tab-chip > .mica-tab-btn:focus-visible {
+	outline: 2px solid var(--mica-accent);
+	outline-offset: -3px;
+}
+
+@container mica-tabs (max-width: 27rem) {
+	.mica-tab-caption {
+		display: none;
+	}
+	.mica-tab-switcher.clickable-icon {
+		gap: 3px;
+		margin-inline-start: 2px;
+	}
+}
+
+/* In very narrow groups the label, menu and touch targets cannot share
+ * one row. Keep DOM and reading order; give the label its full width. */
+@container mica-tabs (max-width: 20rem) {
+	.mica-tabs:not(.mica-side-index) > .mica-tab-nav-outer > .mica-tab-nav,
+	.mica-tabs:not(.mica-side-index) > .mica-tab-nav-outer > .mica-tab-nav-sticky:not(:empty) {
+		flex-basis: 100%;
+	}
+	.mica-tabs:not(.mica-side-index) > .mica-tab-nav-outer > .mica-tab-nav-sticky {
+		justify-content: flex-end;
+		padding-top: 4px;
+	}
+	.mica-tab-switcher.clickable-icon {
+		margin-inline-end: auto;
+	}
+}
+.mica-tab-index[hidden] {
+	display: none;
+}
+.mica-tab-index.clickable-icon:not([hidden]) {
+	display: inline-flex;
+	justify-content: center;
+	margin-inline-start: 4px;
+	width: 28px;
+	height: 28px;
+	border-radius: var(--mica-ctrl-radius);
+}
+.mica-tab-index[aria-pressed="true"] {
+	color: var(--mica-accent);
+	background: color-mix(in srgb, var(--mica-accent) 14%, transparent);
+}
+/* The group owns layout. Direct-child selectors keep nested decks independent. */
+.mica-tabs.mica-side-index {
+	display: grid;
+	grid-template-columns: clamp(13rem, 28%, 17rem) minmax(0, 1fr);
+	align-items: start;
+}
+.mica-tabs.mica-side-index > .mica-tab-nav-outer {
+	flex-flow: column nowrap;
+	align-items: stretch;
+	gap: 4px;
+	padding: 5px;
+	border: 0;
+	border-inline-end: 1px solid var(--mica-border);
+	max-height: clamp(12rem, 52vh, 33rem);
+}
+.mica-side-index > .mica-tab-nav-outer > .mica-tab-nav-sticky {
+	order: -1;
+	padding: 0 0 4px;
+	border-bottom: 1px solid var(--mica-border);
+}
+.mica-tabs.mica-side-index > .mica-tab-nav-outer > .mica-tab-nav {
+	flex: 1 1 auto;
+	flex-direction: column;
+	align-items: stretch;
+	gap: 3px;
+	overflow-x: hidden;
+	overflow-y: auto;
+	min-height: 0;
+}
+.mica-tab-nav[aria-orientation="vertical"] > .mica-tab-chip > button.mica-tab-btn {
+	width: 100%;
+	margin: 0;
+	border-radius: var(--mica-ctrl-radius);
+	min-height: 30px;
+	padding-block: 5px;
+	padding-inline: 6px var(--mica-tab-menu-room, 6px);
+}
+.mica-tab-nav[aria-orientation="vertical"] .mica-tab-btn::before {
+	content: attr(data-position);
+	flex: 0 0 2ch;
+	text-align: end;
+	font-size: var(--font-ui-smaller);
+	font-variant-numeric: tabular-nums;
+	color: var(--text-muted);
+}
+.mica-tab-nav[aria-orientation="vertical"] .mica-tab-btn.is-active::after {
+	inset-block: 4px;
+	inset-inline: 0 auto;
+	width: 3px;
+	height: auto;
+	border-radius: 3px;
+}
+.mica-side-index > .mica-tab-panels {
+	min-width: 0;
+}
+.mica-tab-picker {
+	--mica-picker-width: min(26rem, 100vw - 24px);
+	background: rgb(from var(--mica-surface) r g b / 1);
+	border: 1px solid var(--mica-border);
+}
+@media (min-width: 600px) and (min-height: 500px) {
+	.mica-tab-picker {
+		position: fixed;
+		width: var(--mica-picker-width);
+		max-height: min(26rem, 100vh - 24px);
+		top: clamp(12px, var(--mica-picker-top), 100vh - 26rem - 12px);
+		left: clamp(12px, var(--mica-picker-edge) - var(--mica-picker-width), 100vw - var(--mica-picker-width) - 12px);
+	}
+}
+.mica-tab-picker .mica-tab-choice {
+	display: flex;
+	align-items: baseline;
+	gap: 12px;
+	padding: 8px 12px;
+}
+.mica-tab-choice .mica-tab-title {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+.mica-tab-number {
+	min-width: 2ch;
+	text-align: end;
+	font-size: var(--font-ui-smaller);
+}
+.mica-tab-current {
+	margin-inline-start: auto;
+	font-size: var(--font-ui-smaller);
+	font-weight: 600;
+	color: var(--text-normal);
+}
+
 .mica-tab-chip {
+	max-width: min(100%, 24rem);
 	position: relative;
 	display: inline-flex;
 	align-items: center;
 	flex-shrink: 0;
 }
 
-.mica-tab-btn {
+.mica-tab-btn .mica-tab-title {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.mica-tab-chip > button.mica-tab-btn {
+	box-shadow: none;
+	display: inline-flex;
+	gap: 6px;
+	min-width: 0;
+	max-width: 100%;
+	align-items: center;
+	justify-content: flex-start;
 	appearance: none;
 	border: none;
 	background: transparent;
@@ -262,6 +479,7 @@ body[data-mica-density="compact"],
 	/* Consistent height: let the nav's align-items:stretch decide top/bottom padding. */
 	height: 100%;
 	padding: 4px 14px 6px;
+	padding-inline-end: var(--mica-tab-menu-room, 14px);
 	border-radius: var(--mica-radius) var(--mica-radius) 0 0;
 	cursor: var(--mica-drag-cursor, pointer);
 	font-size: var(--font-ui-small);
@@ -271,7 +489,7 @@ body[data-mica-density="compact"],
 		color 0.1s;
 }
 
-.mica-tab-btn:hover {
+.mica-tab-chip > button.mica-tab-btn:hover {
 	color: var(--mica-tab-fg-active);
 	background: var(--background-modifier-hover);
 }
@@ -295,10 +513,6 @@ body[data-mica-density="compact"],
 	border-radius: 2px 2px 0 0;
 	background: var(--mica-tab-active-rail, var(--mica-accent));
 	pointer-events: none;
-}
-.mica-tab-btn:focus-visible {
-	outline: none;
-	box-shadow: inset 0 -2px 0 color-mix(in srgb, var(--mica-accent) 78%, transparent);
 }
 
 /* Tab style: UNDERLINE — minimal accent underline, no surface change/merge. */
@@ -326,6 +540,7 @@ body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn,
 	height: auto;
 	border-radius: 999px;
 	padding: 3px 12px;
+	padding-inline-end: var(--mica-tab-menu-room, 12px);
 }
 body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn.is-active,
 .mica[data-mica-tabstyle="pill"] .mica-tab-btn.is-active {
@@ -338,20 +553,16 @@ body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn.is
 	padding-bottom: 3px;
 }
 
-/*
- * Delete-tab "×": positioned INSIDE the chip over the button's right padding
- * (so the nav's overflow-x never clips it, and it reads as part of the tab).
- * Editable tabs reserve that right padding; reading-mode tabs don't.
- */
-.mica-chip-copyable .mica-tab-btn {
-	padding-right: 28px;
+/* Reserve the logical end for tab actions, including in pill and index layouts. */
+.mica-chip-copyable.mica-tab-chip {
+	--mica-tab-menu-room: 28px;
 }
 
 .mica-chip-menu {
 	position: absolute;
 	z-index: 3;
 	pointer-events: auto;
-	right: 4px;
+	inset-inline-end: 4px;
 	top: 50%;
 	transform: translateY(-50%);
 	display: grid;
@@ -376,7 +587,7 @@ body[data-mica-tabstyle="pill"] .mica:not([data-mica-tabstyle]) .mica-tab-btn.is
 
 .mica-tab-chip > .mica-responsive-actions {
 	position: absolute;
-	right: 4px;
+	inset-inline-end: 4px;
 	top: 50%;
 	transform: translateY(-50%);
 	z-index: 3;
@@ -763,6 +974,7 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
  * so this reads as a calm status line rather than a bar of buttons.
  */
 .mica-footer {
+	container: mica-footer / inline-size;
 	display: flex;
 	align-items: center;
 	gap: 2px;
@@ -784,6 +996,34 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 }
 .mica-status-cluster {
 	gap: var(--mica-status-control-gap);
+}
+.mica-footer .mica-long-travel {
+	flex: 1 1 auto;
+}
+.mica-footer .mica-status-cluster {
+	flex-wrap: wrap;
+}
+.mica-chip-state,
+.mica-chip-label,
+.mica-head-mode-label {
+	display: none;
+}
+@container mica-footer (min-width:18rem) {
+	.mica-chip-label {
+		display: inline;
+	}
+}
+@container mica-footer (min-width:29rem) {
+	.mica-chip-state {
+		display: inline;
+		color: var(--text-muted);
+		font-size: var(--font-ui-smaller);
+	}
+}
+@container mica-footer (max-width:17.99rem) {
+	.mica-save-now-label {
+		display: none;
+	}
 }
 
 /* Dock layout hides original controls while responsive copies stay separate.
@@ -871,6 +1111,27 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 
 .mica-live-long-dock-portal > .mica-long-dock {
 	top: var(--mica-long-dock-offset);
+}
+
+/* Keep traveling controls below Obsidian's mobile chrome. Phones still
+   render a header when the saved desktop preference is off. Reserve its
+   space even while hidden: native navigation can reappear mid-tap. */
+.is-mobile .mica-live-long-dock-portal {
+	--mica-long-dock-host-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+	--mica-long-dock-host-header: var(--view-header-height, var(--header-height, 0px));
+	--mica-long-dock-host-clearance: var(--mica-long-dock-host-top);
+}
+
+.is-mobile .mica-live-long-dock-portal > .mica-long-dock {
+	top: calc(var(--mica-long-dock-offset) + var(--mica-long-dock-host-clearance));
+}
+
+.is-mobile:is(.show-view-header, .is-phone) .mica-live-long-dock-portal {
+	--mica-long-dock-host-clearance: calc(var(--mica-long-dock-host-top) + var(--mica-long-dock-host-header));
+}
+
+.is-mobile.is-phone .mica-live-long-dock-portal {
+	--mica-long-dock-host-top: var(--view-header-top-offset, var(--safe-area-inset-top, env(safe-area-inset-top, 0px)));
 }
 
 .mica-long-travel {
@@ -1064,8 +1325,8 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
  */
 .mica-auto,
 .mica-auto-secs,
-.mica-save-now,
-.mica-chip {
+.mica-save-now.clickable-icon,
+.mica-chip.clickable-icon {
 	display: inline-flex;
 	align-items: center;
 	height: var(--mica-ctrl-h);
@@ -1090,8 +1351,14 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 	background: var(--background-modifier-hover);
 }
 
-.mica-save-now {
+.mica-save-now.clickable-icon {
 	gap: 5px;
+	color: var(--text-normal);
+	border: 1px solid var(--mica-border);
+	background: var(--mica-surface);
+}
+.mica-save-now.clickable-icon:hover {
+	border-color: var(--mica-accent);
 }
 
 .mica-save-now-icon {
@@ -1138,6 +1405,12 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 }
 
 .mica-chip-count {
+	min-width: 2ch;
+	padding-inline: 4px;
+	border-radius: 4px;
+	text-align: center;
+	background: color-mix(in srgb, var(--mica-accent) 13%, transparent);
+	color: var(--text-normal);
 	font-variant-numeric: tabular-nums;
 }
 
@@ -1372,6 +1645,7 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 }
 .setting-item.mica-setting-stack .setting-item-control {
 	width: 100%;
+	container: mica-settings / inline-size;
 	margin-top: 8px;
 	justify-content: flex-start;
 }
@@ -1382,6 +1656,8 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 /* ---------- Toolbar ribbon composer (settings) ---------- */
 .mica-ribbon-editor {
 	display: grid;
+	width: 100%;
+	text-align: start;
 	grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
 	gap: 10px;
 	align-items: stretch;
@@ -1413,8 +1689,11 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 	flex-direction: column;
 	gap: 1px;
 }
-.mica-ribbon-item {
+.mica-ribbon-item.clickable-icon {
 	display: flex;
+	flex: 0 0 auto;
+	height: auto;
+	min-height: 30px;
 	align-items: center;
 	justify-content: flex-start;
 	gap: 8px;
@@ -1422,12 +1701,12 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 	padding: 5px 8px;
 	border-radius: 6px;
 	font-size: var(--font-ui-small);
-	text-align: left;
-	white-space: nowrap;
-	overflow: hidden;
-	text-overflow: ellipsis;
+	text-align: start;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
-.mica-ribbon-item.is-selected {
+.mica-ribbon-item[aria-pressed="true"] {
+	box-shadow: inset 3px 0 var(--mica-accent, var(--interactive-accent));
 	background: color-mix(in srgb, var(--mica-accent) 24%, transparent);
 	color: var(--text-normal);
 }
@@ -1455,7 +1734,14 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 	border: 1px solid var(--background-modifier-border);
 	border-radius: 6px;
 }
-.mica-ribbon-btn:hover {
+.mica-ribbon-btn:disabled {
+	opacity: 0.4;
+}
+.mica-ribbon-editor button:focus-visible {
+	outline: 2px solid var(--interactive-accent);
+	outline-offset: -2px;
+}
+.mica-ribbon-btn:hover:not(:disabled) {
 	border-color: var(--mica-accent);
 	color: var(--mica-accent);
 }
@@ -1484,16 +1770,27 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 	text-align: center;
 }
 
-@media (max-width: 640px) {
-	.mica-section-action-editor {
-		grid-template-columns: minmax(0, 1fr) 34px minmax(0, 1fr);
+@container mica-settings (max-width: 28rem) {
+	.mica-ribbon-editor {
+		grid-template-columns: minmax(0, 1fr);
 		gap: 6px;
 	}
-	.mica-section-action-editor .mica-ribbon-item {
-		padding-inline: 6px;
+	.mica-ribbon-editor .mica-ribbon-list {
+		min-height: 5rem;
+		max-height: 12rem;
 	}
-	.mica-section-action-editor .mica-ribbon-mid {
-		gap: 4px;
+	.mica-ribbon-mid {
+		flex-direction: row;
+		flex-wrap: wrap;
+	}
+	.mica-ribbon-mid .mica-ribbon-btn:not(:last-child) .svg-icon {
+		transform: rotate(90deg);
+	}
+}
+@media (pointer: coarse) {
+	.mica-ribbon-editor button.clickable-icon {
+		min-width: 40px;
+		min-height: 40px;
 	}
 }
 
@@ -1502,13 +1799,13 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 /* ---------- New themes ---------- */
-body.mica-theme-carbon {
+:is(body, .mica-theme-card).mica-theme-carbon {
 	--mica-accent: #9ba3af;
 }
-body.mica-theme-cyber {
+:is(body, .mica-theme-card).mica-theme-cyber {
 	--mica-accent: #00e5ff;
 }
-body.mica-theme-solar {
+:is(body, .mica-theme-card).mica-theme-solar {
 	--mica-accent: #d98e04;
 }
 
@@ -1517,18 +1814,21 @@ body.mica-theme-solar {
 	position: relative;
 }
 .mica-head {
+	container: mica-head / inline-size;
 	display: flex;
 	align-items: center;
 	gap: 4px;
 	padding: 2px 6px;
-	min-height: 28px;
-	border-bottom: 1px solid transparent;
+	min-height: 32px;
+	border-bottom: 1px solid var(--mica-border);
 	opacity: 0;
+	pointer-events: none;
 	transition: opacity 120ms ease;
 }
 .mica-head.is-pinned,
 .mica:hover .mica-head,
 .mica:focus-within .mica-head {
+	pointer-events: auto;
 	opacity: 1;
 }
 .mica-head-btn {
@@ -1553,7 +1853,11 @@ body.mica-theme-solar {
 	width: 15px;
 	height: 15px;
 }
-.mica-head-name {
+.mica-head-name.clickable-icon {
+	min-width: 0;
+	max-width: min(48%, 29rem);
+	height: auto;
+	min-height: 26px;
 	border: none;
 	background: transparent;
 	box-shadow: none;
@@ -1563,6 +1867,11 @@ body.mica-theme-solar {
 	color: var(--text-normal);
 	cursor: var(--mica-drag-cursor, pointer);
 	border-radius: 6px;
+}
+.mica-head-caption {
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
 }
 .mica-head-name.is-unnamed {
 	color: var(--text-faint);
@@ -1577,14 +1886,31 @@ body.mica-theme-solar {
 }
 .mica-head-mode {
 	display: inline-flex;
-	color: var(--text-faint);
+	align-items: center;
+	flex: none;
+	gap: 5px;
+	font-size: var(--font-ui-smaller);
+	color: var(--text-muted);
+}
+@container mica-head (min-width:35rem) {
+	.mica-head-mode-label {
+		display: inline;
+	}
+	.mica-head-mode {
+		padding-inline: 4px 8px;
+		border-inline-end: 1px solid var(--mica-border);
+	}
 }
 .mica-head-mode .svg-icon {
 	width: 13px;
 	height: 13px;
 }
 .mica-head-summary {
-	color: var(--text-faint);
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 }
 .mica.is-collapsed .mica-head {
@@ -1651,6 +1977,7 @@ body[data-mica-grip="left"] .mica-region-tools {
 	cursor: var(--mica-drag-cursor, pointer);
 }
 .mica-region-grip {
+	flex: none;
 	cursor: var(--mica-drag-cursor, grab);
 }
 .mica-region-grip:active {
@@ -1927,6 +2254,10 @@ button.mica-region-x:hover {
 }
 .mica-icon-picker-search {
 	display: flex;
+	background: var(--mica-chrome);
+	padding: 6px 8px;
+	border: 1px solid var(--mica-border);
+	border-radius: var(--mica-ctrl-radius);
 	align-items: center;
 	gap: var(--size-4-2, 8px);
 }
@@ -1940,7 +2271,7 @@ button.mica-region-x:hover {
 }
 .mica-icon-picker-grid {
 	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+	grid-template-columns: repeat(auto-fill, minmax(min(210px, 100%), 1fr));
 	gap: var(--size-4-2, 8px);
 	max-height: min(55vh, 520px);
 	overflow: auto;
@@ -2138,9 +2469,9 @@ button.mica-region-x:hover {
 	flex-wrap: nowrap;
 	gap: 2px;
 	padding: 4px;
-	border: 1px solid var(--background-modifier-border);
+	border: 1px solid var(--mica-border);
 	border-radius: 10px;
-	background: var(--background-secondary);
+	background: var(--mica-chrome);
 	position: relative;
 	overflow: hidden;
 }
@@ -2191,7 +2522,7 @@ button.mica-region-x:hover {
 }
 .mica-lightbox-stats,
 .mica-lightbox-hint {
-	color: var(--text-faint);
+	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 }
 .mica-lightbox-stats {
@@ -2214,9 +2545,9 @@ button.mica-region-x:hover {
 	flex-direction: column;
 	gap: 5px;
 	padding: 6px 8px;
-	border: 1px solid var(--background-modifier-border);
+	border: 1px solid var(--mica-border);
 	border-radius: 8px;
-	background: var(--background-secondary);
+	background: var(--mica-chrome);
 }
 .mica-find-ribbon[hidden] {
 	display: none;
@@ -2320,6 +2651,7 @@ button.mica-region-x:hover {
 	opacity: 0.35;
 }
 .mica-drop-indicator {
+	box-sizing: border-box;
 	position: fixed;
 	top: 0;
 	left: 0;
@@ -2347,7 +2679,6 @@ button.mica-region-x:hover {
 	transition: outline-color var(--mica-combine-transition-duration) var(--mica-combine-transition-easing);
 }
 .mica-drop-indicator.is-combine-ready {
-	box-sizing: border-box;
 	background: var(--mica-combine-fill);
 	border: var(--mica-combine-ring-width) var(--mica-combine-ring-style) var(--mica-combine-color);
 	border-radius: var(--mica-combine-radius);
@@ -2455,8 +2786,27 @@ body.mica-dnd-active
 	pointer-events: none;
 	visibility: hidden;
 }
-.mica-draggable {
+/* Obsidian's mobile host sets touch-action on clickable buttons.
+   The explicit grip must own the gesture, not the whole scrollable tab. */
+.mica .mica-draggable:not(.mica-tab-chip) {
 	touch-action: none;
+}
+.mica-tab-chip.mica-draggable {
+	touch-action: auto;
+}
+.mica-tab-grip {
+	display: none;
+	touch-action: none;
+}
+@media (any-pointer: coarse) {
+	.mica-tab-grip {
+		display: inline-flex;
+		flex: 0 0 32px;
+		align-items: center;
+		justify-content: center;
+		color: var(--text-muted);
+		min-height: 40px;
+	}
 }
 .mica-group-fold {
 	border: none;
@@ -2682,7 +3032,8 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	width: 280px;
 	flex-shrink: 0;
 	overflow-y: auto;
-	border: 1px solid var(--background-modifier-border);
+	background: var(--mica-chrome);
+	border: 1px solid var(--mica-border);
 	border-radius: 10px;
 	padding: 4px;
 }
@@ -2741,6 +3092,7 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	background: color-mix(in srgb, var(--mica-accent) 8%, transparent);
 }
 .mica-vrow.is-selected {
+	box-shadow: inset 3px 0 var(--mica-accent);
 	background: color-mix(in srgb, var(--mica-accent) 14%, transparent);
 	border-color: color-mix(in srgb, var(--mica-accent) 45%, transparent);
 }
@@ -2775,7 +3127,7 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	height: 12px;
 }
 .mica-vrow-sub {
-	color: var(--text-faint);
+	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 	white-space: nowrap;
 	overflow: hidden;
@@ -2830,17 +3182,15 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	flex-direction: column;
 	gap: 8px;
 }
-.mica-versions-toolbar {
-	display: flex;
-	align-items: center;
-	gap: 8px;
-	flex-wrap: wrap;
-}
 .mica-seg {
 	display: inline-flex;
 	gap: 2px;
 }
 .mica-base-pick {
+	max-width: 100%;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 	font-size: var(--font-ui-smaller);
 	padding: 3px 10px;
 	border-radius: 6px;
@@ -2860,7 +3210,7 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	padding: 6px;
 }
 .mica-diff-caption {
-	color: var(--text-faint);
+	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 	padding: 2px 6px 8px;
 }
@@ -2967,23 +3317,49 @@ body[data-mica-grip="left"] .mica-cell-bar {
 }
 
 /* ---------- Appearance popover ---------- */
-.mica-appearance {
-	position: absolute;
-	top: 34px;
-	right: 8px;
-	z-index: 40;
-	width: min(300px, calc(100% - 16px));
+.mica-appearance,
+.mica-popover.mica-navpop,
+.mica-popover.mica-tb-popover {
+	position: fixed;
+	inset: auto;
+	margin: 0;
+	min-width: min(16rem, var(--mica-panel-width, calc(100vw - 16px)));
+	max-width: min(23rem, var(--mica-panel-width, calc(100vw - 16px)));
+	max-height: var(--mica-panel-height, calc(100vh - 16px));
+	overflow-y: auto;
+	overscroll-behavior: contain;
 	box-sizing: border-box;
 	padding: 10px;
-	border: 1px solid var(--background-modifier-border);
-	border-radius: 10px;
+	border: 1px solid var(--mica-border);
+	border-radius: 12px;
 	background: var(--background-primary);
+	color: var(--text-normal);
 	box-shadow: var(--shadow-l, 0 8px 30px rgba(0, 0, 0, 0.3));
 }
-.mica-appearance-title {
-	font-weight: 600;
+.mica-appearance {
+	width: min(23rem, var(--mica-panel-width));
+	z-index: 40;
+}
+.mica-panel-head {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	border-bottom: 1px solid var(--mica-border);
+	padding: 0 0 6px 3px;
+	margin-bottom: 10px;
 	font-size: var(--font-ui-small);
-	margin-bottom: 8px;
+	font-weight: var(--font-semibold, 600);
+	color: var(--text-normal);
+}
+.mica-panel-close {
+	flex-shrink: 0;
+}
+.mica-radius-value {
+	min-width: 4ch;
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+	color: var(--text-normal);
 }
 .mica-appearance-row {
 	display: flex;
@@ -2994,21 +3370,29 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	font-size: var(--font-ui-smaller);
 	color: var(--text-muted);
 }
+.mica-appearance-row.is-segmented {
+	flex-direction: column;
+	align-items: stretch;
+}
 .mica-appearance-label {
-	flex: 0 0 52px;
+	color: var(--text-normal);
+	flex: 0 0 auto;
 	min-width: 0;
 }
 .mica-appearance-segments {
 	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(min(76px, 100%), 1fr));
-	gap: 6px;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 4px;
 	flex: 1 1 auto;
 	min-width: 0;
 }
 .mica-appearance-segments.is-four {
-	grid-template-columns: repeat(auto-fit, minmax(min(76px, 100%), 1fr));
+	grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .mica-appearance-row .mica-pop-seg {
+	min-height: 30px;
+	height: auto;
+	line-height: 1.3;
 	width: 100%;
 	min-width: 0;
 	padding-inline: 6px;
@@ -3045,7 +3429,10 @@ body[data-mica-grip="left"] .mica-cell-bar {
 	color: var(--mica-accent);
 }
 .mica-appearance-hint {
-	color: var(--text-faint);
+	border-top: 1px solid var(--mica-border);
+	padding: 8px 2px 0;
+	line-height: 1.5;
+	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
 }
 
@@ -3068,53 +3455,97 @@ body[data-mica-grip="left"] .mica-cell-bar {
 /* ---------- Settings: theme gallery ---------- */
 .mica-theme-gallery {
 	display: grid;
-	grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-	gap: 8px;
-	margin: 8px 0 16px;
+	grid-template-columns: repeat(auto-fit, minmax(min(126px, 100%), 1fr));
+	gap: 10px;
+	margin: 10px 0 6px;
 }
-.mica-theme-card {
+.mica-theme-gallery > button.mica-theme-card {
 	display: flex;
 	flex-direction: column;
+	align-items: stretch;
+	justify-content: flex-start;
+	height: auto;
+	width: 100%;
+	min-width: 0;
+	padding: 6px;
 	gap: 6px;
-	padding: 8px;
-	border: 1px solid var(--background-modifier-border);
-	border-radius: 10px;
 	background: var(--background-primary);
-	cursor: var(--mica-drag-cursor, pointer);
+	color: var(--text-normal);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m, 8px);
 	box-shadow: none;
+	cursor: pointer;
 }
-.mica-theme-card.is-on {
+.mica-theme-gallery > button.mica-theme-card:hover {
+	border-color: var(--text-muted);
+}
+.mica-theme-gallery > button.mica-theme-card[aria-pressed="true"] {
 	border-color: var(--mica-accent);
 	box-shadow: 0 0 0 1px var(--mica-accent);
 }
+.mica-theme-gallery > button.mica-theme-card:focus-visible {
+	outline: 2px solid var(--text-normal);
+	outline-offset: 2px;
+}
 .mica-theme-mini {
-	border-radius: 6px;
+	display: block;
+	width: 100%;
+	border-radius: var(--radius-s, 5px);
 	overflow: hidden;
-	border: 1px solid color-mix(in srgb, var(--mica-accent) 35%, var(--background-modifier-border));
+	border: 1px solid var(--mica-border);
 }
 .mica-theme-mini-tabs {
 	display: flex;
-	gap: 2px;
-	padding: 3px;
-	background: var(--background-secondary);
+	gap: 5px;
+	padding: 6px 7px 5px;
+	background: var(--mica-tab-bg);
 }
 .mica-theme-mini-tabs span {
 	flex: 1;
-	height: 6px;
+	height: 5px;
 	border-radius: 2px;
-	background: var(--background-modifier-border);
+	background: color-mix(in srgb, var(--text-muted) 38%, transparent);
 }
 .mica-theme-mini-tabs span.is-active {
 	background: var(--mica-accent);
 }
 .mica-theme-mini-body {
-	height: 22px;
-	background: color-mix(in srgb, var(--mica-accent) 7%, var(--background-primary));
+	display: grid;
+	gap: 5px;
+	padding: 9px 7px;
+	background: var(--mica-surface);
+}
+.mica-theme-mini-body span {
+	height: 3px;
+	border-radius: 2px;
+	background: color-mix(in srgb, var(--text-muted) 40%, transparent);
+}
+.mica-theme-mini-body span:last-child {
+	width: 62%;
 }
 .mica-theme-card-name {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 4px;
+	padding-inline: 2px;
+	color: var(--text-normal);
 	font-size: var(--font-ui-smaller);
-	color: var(--text-muted);
-	text-align: center;
+	white-space: normal;
+	text-align: start;
+	overflow-wrap: anywhere;
+}
+.mica-theme-check {
+	display: flex;
+	flex: none;
+	visibility: hidden;
+}
+.mica-theme-check svg.svg-icon {
+	width: 14px;
+	height: 14px;
+}
+.mica-theme-card[aria-pressed="true"] .mica-theme-check {
+	visibility: visible;
 }
 
 /* ---------- v2.1 polish: navigator flash, z-order, icon fixes ---------- */
@@ -3449,8 +3880,33 @@ body[data-mica-grip="left"] .mica-grid-tools {
 .mica-md {
 	min-width: 0;
 }
+/* A section already has an insertion target between it and its neighbors.
+   Keep Markdown's interior rhythm, not a second outer paragraph margin.
+   List scaffolding must not inherit CM's whitespace-preserving newlines. */
+.mica-region > .mica-md > .mica-md-inner > :is(p, ul, ol):first-child {
+	margin-block-start: 0;
+}
+.mica-region > .mica-md > .mica-md-inner > :is(p, ul, ol):last-child {
+	margin-block-end: 0;
+}
+.mica-md-inner :is(ul, ol) {
+	white-space: normal;
+}
 .mica-md-inner :is(p, li, td, th) {
 	white-space: break-spaces;
+}
+/* In live previews Markdown's renderer can be outside .markdown-rendered.
+   Respect host table tokens without assuming its wrapper exists. */
+:where(.mica-md-inner) table {
+	border-collapse: collapse;
+}
+:where(.mica-md-inner) :is(th, td) {
+	padding: var(--table-cell-padding, 4px 10px);
+	border: var(--table-border-width, 1px) solid var(--table-border-color, var(--mica-border));
+	vertical-align: top;
+}
+:where(.mica-md-inner) th {
+	background-color: var(--table-header-background, var(--mica-chrome));
 }
 
 /* ---------- Responsive toolbar overflow ---------- */
@@ -3476,6 +3932,8 @@ body[data-mica-grip="left"] .mica-grid-tools {
    over text. Keep the theme's hue, strip the alpha (relative color syntax).
    In-flow surfaces (the card, editors) keep the theme's translucency.
    ═══════════════════════════════════════════════════════════════════════ */
+.mica-popover.mica-navpop,
+.mica-popover.mica-tb-popover,
 .mica-popover,
 .mica-region-tools,
 .mica-cell-bar,
@@ -3485,7 +3943,7 @@ body[data-mica-grip="left"] .mica-grid-tools {
 .mica-insert-plus,
 .mica-boundary-plus {
 	/* `/ 1` is load-bearing: an omitted alpha INHERITS the origin's alpha. */
-	background: rgb(from var(--background-primary) r g b / 1);
+	background: rgb(from var(--mica-surface) r g b / 1);
 }
 
 /* Toolbar pickers mount on BODY and must clear Obsidian's modal layer —
@@ -3495,19 +3953,71 @@ body[data-mica-grip="left"] .mica-grid-tools {
 }
 
 /* ---------- Navigator popover (tree + drag-to-reorder) ---------- */
-.mica-navpop {
-	position: fixed;
+.mica-popover.mica-navpop {
 	z-index: 999;
-	min-width: 240px;
-	max-width: 340px;
+	display: flex;
+	flex-direction: column;
+	padding: 8px;
+	width: min(22rem, var(--mica-panel-width));
+}
+.mica-navpop .mica-panel-head {
+	margin-bottom: 6px;
+}
+.mica-nav-tools {
+	display: flex;
+	flex: 0 0 auto;
+	flex-wrap: wrap;
+	gap: 4px;
+	margin-bottom: 6px;
+}
+.mica-nav-list {
 	overflow-y: auto;
-	padding: 4px;
+	min-height: 0;
+	overscroll-behavior: contain;
+}
+.mica-nav-children[hidden] {
+	display: none;
+}
+.mica-nav-entry {
+	--mica-nav-disclosure-size: 28px;
+	display: flex;
+	align-items: center;
+	gap: 4px;
+}
+.mica-nav-entry:not(.has-disclosure)::before {
+	content: "";
+	flex: 0 0 var(--mica-nav-disclosure-size);
+}
+.mica-nav-disclosure.clickable-icon {
+	flex: 0 0 var(--mica-nav-disclosure-size);
+	min-width: var(--mica-nav-disclosure-size);
+	min-height: var(--mica-nav-disclosure-size);
+	padding: 0;
+}
+.mica-nav-disclosure svg.svg-icon {
+	width: 14px;
+	height: 14px;
+}
+.mica-nav-disclosure[aria-expanded="false"] svg.svg-icon {
+	transform: rotate(-90deg);
+}
+.mica-nav-disclosure[aria-expanded="false"]:dir(rtl) svg.svg-icon {
+	transform: rotate(90deg);
+}
+.mica-nav-disclosure:focus-visible,
+.mica-nav-tools > button:focus-visible,
+.mica-nav-row:focus-visible {
+	outline: 2px solid var(--mica-accent);
+	outline-offset: -2px;
 }
 .mica-nav-row.is-current {
 	background: color-mix(in srgb, var(--mica-accent) 18%, transparent);
 	color: var(--text-normal);
 }
 .mica-nav-row {
+	flex: 1;
+	min-width: 0;
+	min-height: 30px;
 	display: flex;
 	align-items: center;
 	gap: 7px;
@@ -3549,7 +4059,9 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	white-space: nowrap;
 }
 .mica-nav-count {
-	margin-left: auto;
+	margin-inline-start: auto;
+	flex-shrink: 0;
+	font-variant-numeric: tabular-nums;
 	font-size: var(--font-ui-smaller);
 	color: var(--text-faint);
 }
@@ -3571,6 +4083,34 @@ body[data-mica-grip="left"] .mica-grid-tools {
 		opacity: 1;
 		pointer-events: auto;
 	}
+	/* Narrow open tab groups put controls below the rail. Keep that control
+	 * row below the summary after folding, without reducing touch targets. */
+	.mica-tabs.is-folded {
+		container: mica-folded-tabs / inline-size;
+	}
+	@container mica-folded-tabs (max-width: 20rem) {
+		.mica-tabs.is-folded > .mica-fold-bar {
+			display: grid;
+			grid-template-columns: auto minmax(0, 1fr) auto;
+			grid-template-rows: minmax(40px, auto) auto;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-fold-text {
+			grid-area: 1 / 2 / 2 / -1;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-footer-spacer {
+			display: none;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-fold-grip {
+			grid-area: 2 / 2;
+			justify-self: end;
+		}
+		.mica-tabs.is-folded > .mica-fold-bar > .mica-responsive-actions {
+			grid-area: 2 / 3;
+		}
+		body[data-mica-grip="left"] .mica-tabs.is-folded > .mica-fold-bar > .mica-fold-grip {
+			grid-column: 1;
+		}
+	}
 	/* Touch has no hover state from which to reveal the only drag target. */
 	.mica-fold-bar .mica-fold-grip {
 		opacity: 1;
@@ -3590,6 +4130,18 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	.mica-region.is-editing > .mica-region-tools {
 		display: none;
 	}
+	/* Persistently visible tools cannot overlay the first line or the next section. */
+	.mica-region > .mica-region-tools,
+	.mica-nested-tools {
+		position: static;
+		display: flex;
+		max-width: 100%;
+		width: fit-content;
+		margin: 4px 0 4px auto;
+	}
+	body[data-mica-grip="left"] .mica-region-tools {
+		margin: 4px auto 4px 0;
+	}
 	/* Two 40px cell controls cannot safely overlay a narrow/empty cell: they
 	 * would consume the entire tap surface. Keep them direct and visible, but
 	 * place the touch toolbar in normal flow below the authored content. */
@@ -3600,7 +4152,35 @@ body[data-mica-grip="left"] .mica-grid-tools {
 		margin: 4px 4px 4px auto;
 	}
 	.mica-head {
+		pointer-events: auto;
 		opacity: 1;
+	}
+	.mica-head-name.clickable-icon,
+	.mica-chip.clickable-icon,
+	.mica-save-now.clickable-icon {
+		min-height: 40px;
+		min-width: 40px;
+	}
+	/* Keep the whole-block fold target usable when the collapsed summary and
+	 * actions compete for width; the surrounding label is the flexible part. */
+	.mica-collapse-anchor {
+		flex: none;
+	}
+	.mica-tab-index.clickable-icon:not([hidden]),
+	.mica-tab-switcher.clickable-icon,
+	.mica-tab-nav[aria-orientation="vertical"] > .mica-tab-chip > button.mica-tab-btn {
+		min-height: 40px;
+		min-width: 40px;
+	}
+	.mica-nav-row,
+	.mica-nav-tools > button,
+	.mica-appearance-row .mica-pop-seg,
+	.mica-appearance-row input[type="range"],
+	.mica-appearance-row input[type="color"] {
+		min-height: 40px;
+	}
+	.mica-nav-entry {
+		--mica-nav-disclosure-size: 40px;
 	}
 	.mica-region-grip,
 	.mica-minitool,
@@ -3632,11 +4212,13 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	.mica-boundary-plus {
 		opacity: 0.6;
 	}
-	.mica-tab-btn {
+	.mica-tab-btn,
+	.mica-tab-switcher.clickable-icon,
+	.mica-tab-picker .mica-tab-choice {
 		min-height: 40px;
 	}
-	.mica-chip-copyable .mica-tab-btn {
-		padding-right: 44px;
+	.mica-chip-copyable.mica-tab-chip {
+		--mica-tab-menu-room: 44px;
 	}
 	.mica-group-grip,
 	.mica-vrow-more {
@@ -3648,6 +4230,24 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	}
 	.mica-vrow-cmp {
 		right: 46px;
+	}
+}
+
+/* Host-native menus and form elements keep the user's interaction colors.
+ * Match their surrounding surfaces to the card, including detached dialogs. */
+:is(.mica-lightbox, .mica-versions-modal, .mica-icon-picker-modal, .mica-version-label-modal) {
+	background-color: var(--mica-surface);
+}
+:is(.mica-lightbox-editor, .mica-lightbox-preview, .mica-versions-surface, .mica-icon-picker-grid):focus-within {
+	border-color: var(--mica-accent);
+}
+@media (forced-colors: active) {
+	.mica-tab-btn[aria-selected="true"],
+	.mica-theme-card[aria-pressed="true"],
+	.mica-vrow.is-selected,
+	.mica-pop-seg.is-on {
+		outline: 2px solid Highlight;
+		outline-offset: -3px;
 	}
 }
 
@@ -3684,9 +4284,14 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	.mica-versions-root {
 		flex-direction: column;
 	}
+	.mica-find-ribbon,
+	.mica-versions-toolbar {
+		max-height: 34vh;
+		overflow-y: auto;
+	}
 	.mica-versions-list {
 		width: auto;
-		max-height: min(30vh, 220px);
+		max-height: min(25vh, 220px);
 		flex-shrink: 1;
 	}
 	.mica-versions-main {
@@ -3791,21 +4396,24 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	display: flex;
 	align-items: flex-end;
 	flex-wrap: wrap;
-	gap: 12px;
+	gap: 10px;
 }
 .mica-vt-group {
+	max-width: 100%;
 	display: flex;
 	flex-direction: column;
 	gap: 3px;
 }
 .mica-vt-label {
 	font-size: var(--font-ui-smaller);
-	color: var(--text-faint);
+	color: var(--text-muted);
+	font-weight: var(--font-medium);
 	text-transform: uppercase;
 	letter-spacing: 0.04em;
 }
 .mica-vt-body {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	gap: 6px;
 }
@@ -4307,7 +4915,7 @@ body[data-mica-dock-surface="custom"] {
 	height: 18px;
 	padding-inline: 3px;
 	border-radius: 999px;
-	background: var(--mica-accent);
+	background: var(--interactive-accent);
 	color: var(--text-on-accent);
 	font: 600 10px/1 var(--font-interface);
 	pointer-events: none;

@@ -10,15 +10,13 @@
 //! container may hold `:::` containers. Colons inside a code block are inert.
 
 use serde::{Deserialize, Serialize};
+use std::ops::ControlFlow;
 
 /// Bound structural recursion so hostile input cannot exhaust the native or
 /// WebAssembly stack. Deeper directive-looking lines remain opaque markdown;
 /// their exact bytes still round-trip.
 const MAX_STRUCTURAL_DEPTH: usize = 128;
-
-/// Keep the common many-short-lines case allocation-free without reserving
-/// memory proportional to bytes for adversarial or generated long lines.
-const MAX_LINE_START_PREALLOC: usize = 4_096;
+const TAB_PREFIX: &str = "tab:";
 
 /// Parsed content of one block: an ordered list of top-level nodes.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -59,48 +57,95 @@ pub enum Node {
 
 /// Parse block content into a [`Cst`].
 pub fn parse_block_impl(content: &str) -> Cst {
-    let src = Src::new(content);
-    let mut pos = 0;
-    let (children, _stop) = parse_children(&src, &mut pos, None, false, false, 0);
+    let mut children = Vec::new();
+    // Only a leaf visitor can request early termination.
+    let _ = parse_children(
+        &mut Src::new(content),
+        &mut Output::Tree(&mut children),
+        None,
+        false,
+        false,
+        0,
+    );
     Cst { children }
 }
 
-/// The source text plus a line-start offset table: line `i` spans
-/// `starts[i]..starts[i + 1]` (newline included). Because every leaf — a prose
-/// run, a code fence, a callout — is a CONTIGUOUS span of the source, its text
-/// is built with one exact-size copy of `slice(a, b)` instead of per-line
-/// `push_str` accumulation.
+/// Walk the very same grammar as the editor without allocating an owned CST.
+/// Each leaf borrows its exact source span. A caller can stop at any leaf.
+pub(crate) fn visit_leaves<'a>(
+    content: &'a str,
+    mut visit: impl FnMut(&'a str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    parse_children(
+        &mut Src::new(content),
+        &mut Output::Leaves(&mut visit),
+        None,
+        false,
+        false,
+        0,
+    )?;
+    ControlFlow::Continue(())
+}
+
+enum Output<'a, 'out> {
+    Tree(&'out mut Vec<Node>),
+    Leaves(&'out mut dyn FnMut(&'a str) -> ControlFlow<()>),
+}
+
+impl<'a> Output<'a, '_> {
+    fn nested<'b>(&'b mut self, children: &'b mut Vec<Node>) -> Output<'a, 'b> {
+        match self {
+            Self::Tree(_) => Output::Tree(children),
+            Self::Leaves(visit) => Output::Leaves(*visit),
+        }
+    }
+
+    fn leaf(&mut self, text: &'a str, is_code: bool) -> ControlFlow<()> {
+        match self {
+            Self::Leaves(visit) => visit(text),
+            Self::Tree(children) => {
+                children.push(Node::Leaf {
+                    text: text.to_string(),
+                    is_code,
+                });
+                ControlFlow::Continue(())
+            }
+        }
+    }
+
+    fn flush_md(&mut self, src: &Src<'a>, start: &mut Option<usize>) -> ControlFlow<()> {
+        if let Some(start) = start.take() {
+            self.leaf(&src.text[start..src.offset], false)?;
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// One cursor is shared by every nesting level. Lookahead leaves an ancestor
+/// closer for its owner without indexing the suffix.
 struct Src<'a> {
     text: &'a str,
-    starts: Vec<usize>,
+    lines: std::iter::Peekable<std::str::SplitInclusive<'a, char>>,
+    offset: usize,
 }
 
 impl<'a> Src<'a> {
     fn new(text: &'a str) -> Self {
-        let estimated_lines = text.len() / 32 + 2;
-        let mut starts = Vec::with_capacity(estimated_lines.min(MAX_LINE_START_PREALLOC));
-        starts.push(0);
-        // match_indices uses std's SIMD-accelerated byte search.
-        starts.extend(text.match_indices('\n').map(|(i, _)| i + 1));
-        if starts.last() != Some(&text.len()) {
-            starts.push(text.len()); // final line without a trailing newline
+        Self {
+            text,
+            lines: text.split_inclusive('\n').peekable(),
+            offset: 0,
         }
-        Self { text, starts }
     }
 
-    /// Number of lines.
-    fn line_count(&self) -> usize {
-        self.starts.len() - 1
+    fn peek(&mut self) -> Option<&'a str> {
+        self.lines.peek().copied()
     }
 
-    /// Line `i`, including its newline (when present).
-    fn line(&self, i: usize) -> &'a str {
-        &self.text[self.starts[i]..self.starts[i + 1]]
-    }
-
-    /// The exact source of lines `a..b`.
-    fn slice(&self, a: usize, b: usize) -> &'a str {
-        &self.text[self.starts[a]..self.starts[b]]
+    fn advance(&mut self) {
+        if let Some(line) = self.lines.next() {
+            self.offset += line.len();
+        }
     }
 }
 
@@ -152,13 +197,13 @@ fn write_node(node: &Node, out: &mut String) {
 }
 
 /// Why [`parse_children`] stopped.
-enum Stop {
+enum Stop<'a> {
     /// Input exhausted.
     Eof,
     /// A `:::` closer for the current container was consumed (its exact line).
-    Closed(String),
-    /// A `tab:` delimiter is next (not consumed) — only while parsing a tab body.
-    NextTab,
+    Closed(&'a str),
+    /// The next sibling's exact opening line, already consumed.
+    NextTab(&'a str),
     /// A `:::` closer for an ANCESTOR is next (not consumed) — only in a tab body.
     AncestorClose,
 }
@@ -167,50 +212,66 @@ enum Stop {
 /// the friendly, closer-free `tab: Title` delimiters (which auto-close at the
 /// next `tab:`, an enclosing `:::`, or end of block) and the explicit `:::`
 /// colon-fence directives used for nesting. Code fences are opaque.
-fn parse_children(
-    src: &Src<'_>,
-    pos: &mut usize,
+fn parse_children<'a>(
+    src: &mut Src<'a>,
+    output: &mut Output<'a, '_>,
     close_colons: Option<usize>,
     in_tab_body: bool,
     in_tabs_group: bool,
     depth: usize,
-) -> (Vec<Node>, Stop) {
-    let mut children = Vec::new();
+) -> ControlFlow<(), Stop<'a>> {
     // First line of the currently open prose run, if any, and whether that
     // run is blank lines (spacing) or content (a paragraph).
     let mut md_start: Option<usize> = None;
     let mut md_blank = false;
 
-    while *pos < src.line_count() {
-        let line = src.line(*pos);
+    while let Some(line) = src.peek() {
         let text = trim_eol(line);
 
         // 1. A closing fence for the current (or, in a tab body, an ancestor) container?
         if let Some(cc) = close_colons {
             if let Some(n) = colon_close_len(text) {
                 if n >= cc {
-                    flush_md(&mut children, src, &mut md_start, *pos);
+                    output.flush_md(src, &mut md_start)?;
                     if in_tab_body {
-                        return (children, Stop::AncestorClose); // belongs to an ancestor
+                        return ControlFlow::Continue(Stop::AncestorClose); // belongs to an ancestor
                     }
-                    *pos += 1;
-                    return (children, Stop::Closed(line.to_string()));
+                    src.advance();
+                    return ControlFlow::Continue(Stop::Closed(line));
                 }
             }
         }
 
         // 2. A `tab:` delimiter — the friendly, closer-free tab syntax.
-        if tab_delim(text).is_some() {
-            flush_md(&mut children, src, &mut md_start, *pos);
+        if text.starts_with(TAB_PREFIX) {
+            output.flush_md(src, &mut md_start)?;
+            src.advance();
             if in_tab_body {
-                return (children, Stop::NextTab); // end this tab; leave the delimiter
+                return ControlFlow::Continue(Stop::NextTab(line));
             }
             // Inside an explicit `:::tabs`, delimiters ARE the group's tabs —
             // wrapping them in a second tabs group hides them from renderers.
             if in_tabs_group {
-                children.extend(collect_delim_tab_nodes(src, pos, close_colons, depth));
+                collect_delim_tab_nodes(src, output, line, close_colons, depth)?;
             } else {
-                children.push(collect_delim_tabs(src, pos, close_colons, depth));
+                let mut tabs = Vec::new();
+                collect_delim_tab_nodes(
+                    src,
+                    &mut output.nested(&mut tabs),
+                    line,
+                    close_colons,
+                    depth,
+                )?;
+                if let Output::Tree(children) = output {
+                    children.push(Node::Container {
+                        name: "tabs".to_string(),
+                        title: String::new(),
+                        colons: 0,
+                        open_line: String::new(),
+                        children: tabs,
+                        close_line: String::new(),
+                    });
+                }
             }
             continue;
         }
@@ -218,44 +279,47 @@ fn parse_children(
         // 3. A colon-fence directive opens a nested container (explicit nesting).
         if depth < MAX_STRUCTURAL_DEPTH {
             if let Some((colons, name, title)) = colon_open(text) {
-                flush_md(&mut children, src, &mut md_start, *pos);
-                let open_line = line.to_string();
-                *pos += 1;
-                let (kids, stop) =
-                    parse_children(src, pos, Some(colons), false, name == "tabs", depth + 1);
-                let close_line = if let Stop::Closed(l) = stop {
-                    l
-                } else {
-                    String::new()
-                };
-                children.push(Node::Container {
-                    name,
-                    title,
-                    colons,
-                    open_line,
-                    children: kids,
-                    close_line,
-                });
+                output.flush_md(src, &mut md_start)?;
+                src.advance();
+                let mut kids = Vec::new();
+                let stop = parse_children(
+                    src,
+                    &mut output.nested(&mut kids),
+                    Some(colons),
+                    false,
+                    name == "tabs",
+                    depth + 1,
+                )?;
+                if let Output::Tree(children) = output {
+                    children.push(Node::Container {
+                        name: name.to_string(),
+                        title: title.to_string(),
+                        colons,
+                        open_line: line.to_string(),
+                        children: kids,
+                        close_line: if let Stop::Closed(l) = stop {
+                            l.to_string()
+                        } else {
+                            String::new()
+                        },
+                    });
+                }
                 continue;
             }
         }
 
         // 4. A code fence opens an opaque code leaf (colons/tabs inside are inert).
         if let Some((fc, fl)) = code_open(text) {
-            flush_md(&mut children, src, &mut md_start, *pos);
-            let start = *pos;
-            *pos += 1;
-            while *pos < src.line_count() {
-                let l = src.line(*pos);
-                *pos += 1;
+            output.flush_md(src, &mut md_start)?;
+            let start = src.offset;
+            src.advance();
+            while let Some(l) = src.peek() {
+                src.advance();
                 if is_code_close(trim_eol(l), fc, fl) {
                     break;
                 }
             }
-            children.push(Node::Leaf {
-                text: src.slice(start, *pos).to_string(),
-                is_code: true,
-            });
+            output.leaf(&src.text[start..src.offset], true)?;
             continue;
         }
 
@@ -264,20 +328,17 @@ fn parse_children(
         //    Quoted continuations stay inside; a NEW top-level callout header
         //    or any unquoted line ends it.
         if callout_open(text) {
-            flush_md(&mut children, src, &mut md_start, *pos);
-            let start = *pos;
-            *pos += 1;
-            while *pos < src.line_count() {
-                let t = trim_eol(src.line(*pos));
+            output.flush_md(src, &mut md_start)?;
+            let start = src.offset;
+            src.advance();
+            while let Some(l) = src.peek() {
+                let t = trim_eol(l);
                 if !quoted_line(t) || callout_open(t) {
                     break;
                 }
-                *pos += 1;
+                src.advance();
             }
-            children.push(Node::Leaf {
-                text: src.slice(start, *pos).to_string(),
-                is_code: false,
-            });
+            output.leaf(&src.text[start..src.offset], false)?;
             continue;
         }
 
@@ -289,88 +350,58 @@ fn parse_children(
         let blank = text.trim().is_empty();
         match md_start {
             Some(_) if md_blank != blank => {
-                flush_md(&mut children, src, &mut md_start, *pos);
-                md_start = Some(*pos);
+                output.flush_md(src, &mut md_start)?;
+                md_start = Some(src.offset);
                 md_blank = blank;
             }
             None => {
-                md_start = Some(*pos);
+                md_start = Some(src.offset);
                 md_blank = blank;
             }
             Some(_) => {}
         }
-        *pos += 1;
+        src.advance();
     }
 
-    flush_md(&mut children, src, &mut md_start, src.line_count());
-    (children, Stop::Eof)
+    output.flush_md(src, &mut md_start)?;
+    ControlFlow::Continue(Stop::Eof)
 }
 
 /// Consume consecutive `tab:` sections into bare `tab` containers. Each tab
 /// auto-closes at the next delimiter, an enclosing `:::` closer, or EOF.
-fn collect_delim_tab_nodes(
-    src: &Src<'_>,
-    pos: &mut usize,
+fn collect_delim_tab_nodes<'a>(
+    src: &mut Src<'a>,
+    output: &mut Output<'a, '_>,
+    mut line: &'a str,
     close_colons: Option<usize>,
     depth: usize,
-) -> Vec<Node> {
-    let mut tabs = Vec::new();
-    while *pos < src.line_count() {
-        let line = src.line(*pos);
-        let Some(name) = tab_delim(trim_eol(line)) else {
-            break;
-        };
-        let open_line = line.to_string();
-        *pos += 1;
-        let (body, stop) = parse_children(src, pos, close_colons, true, false, depth + 1);
-        tabs.push(Node::Container {
-            name: "tab".to_string(),
-            title: name.to_string(),
-            colons: 0,
-            open_line,
-            children: body,
-            close_line: String::new(),
-        });
-        if !matches!(stop, Stop::NextTab) {
-            break; // Eof or an ancestor's closer ends the group
-        }
-    }
-    tabs
-}
-
-/// Wrap a run of `tab:` sections in the implicit (friendly-form) tabs group.
-fn collect_delim_tabs(
-    src: &Src<'_>,
-    pos: &mut usize,
-    close_colons: Option<usize>,
-    depth: usize,
-) -> Node {
-    Node::Container {
-        name: "tabs".to_string(),
-        title: String::new(),
-        colons: 0,
-        open_line: String::new(),
-        children: collect_delim_tab_nodes(src, pos, close_colons, depth),
-        close_line: String::new(),
-    }
-}
-
-/// `tab: Title` at column 0 → `Title` — the friendly, closer-free delimiter.
-/// Borrows so a "is this a delimiter?" probe allocates nothing.
-fn tab_delim(text: &str) -> Option<&str> {
-    Some(text.strip_prefix("tab:")?.trim())
-}
-
-/// Close the open prose run (lines `md_start..end`) into one leaf.
-fn flush_md(children: &mut Vec<Node>, src: &Src<'_>, md_start: &mut Option<usize>, end: usize) {
-    if let Some(start) = md_start.take() {
-        if end > start {
-            children.push(Node::Leaf {
-                text: src.slice(start, end).to_string(),
-                is_code: false,
+) -> ControlFlow<()> {
+    loop {
+        let mut body = Vec::new();
+        let stop = parse_children(
+            src,
+            &mut output.nested(&mut body),
+            close_colons,
+            true,
+            false,
+            depth + 1,
+        )?;
+        if let Output::Tree(tabs) = output {
+            tabs.push(Node::Container {
+                name: "tab".to_string(),
+                title: line[TAB_PREFIX.len()..].trim().to_string(),
+                colons: 0,
+                open_line: line.to_string(),
+                children: body,
+                close_line: String::new(),
             });
         }
+        let Stop::NextTab(next) = stop else {
+            break; // Eof or an ancestor's closer ends the group
+        };
+        line = next;
     }
+    ControlFlow::Continue(())
 }
 
 fn trim_eol(line: &str) -> &str {
@@ -384,7 +415,7 @@ fn leading_spaces(text: &str) -> usize {
 
 /// `:::name title` → `(colons, name, title)`. Requires a name (a bare `:::` is a
 /// close, not an open).
-fn colon_open(text: &str) -> Option<(usize, String, String)> {
+fn colon_open(text: &str) -> Option<(usize, &str, &str)> {
     let indent = leading_spaces(text);
     if indent > 3 {
         return None;
@@ -395,15 +426,14 @@ fn colon_open(text: &str) -> Option<(usize, String, String)> {
         return None;
     }
     let after = rest[colons..].trim_start();
-    let name: String = after
-        .chars()
-        .take_while(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
-        .collect();
+    let end = after
+        .find(|c: char| !c.is_alphanumeric() && c != '-' && c != '_')
+        .unwrap_or(after.len());
+    let (name, rest) = after.split_at(end);
     if name.is_empty() {
         return None;
     }
-    let title = after[name.len()..].trim().to_string();
-    Some((colons, name, title))
+    Some((colons, name, rest.trim()))
 }
 
 /// A bare closing fence `:::` (>= 3 colons, only whitespace after) → its length.
@@ -464,14 +494,14 @@ mod tests {
     }
 
     #[test]
-    fn single_long_line_does_not_reserve_offsets_for_phantom_lines() {
+    fn single_long_line_cursor_advances_once_and_roundtrips() {
         let content = "x".repeat(1024 * 1024);
-        let src = Src::new(&content);
-        assert_eq!(src.line_count(), 1);
-        assert!(
-            src.starts.capacity() <= MAX_LINE_START_PREALLOC,
-            "one physical line should not reserve offsets proportional to its byte length"
-        );
+        let mut src = Src::new(&content);
+        assert_eq!(src.peek(), Some(content.as_str()));
+        src.advance();
+        assert_eq!(src.offset, content.len());
+        assert_eq!(src.peek(), None);
+        roundtrips(&content);
     }
 
     #[test]
@@ -790,7 +820,34 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_leaf_walk_stops_inside_a_friendly_tab_in_an_explicit_group() {
+        let prefix = ":::tabs\r\ntab: 🐉\n";
+        let callout = "> [!note] First\n> body\r\n";
+        let src = format!("{prefix}{callout}tab: Second\ntrailing\n:::\n");
+        let mut count = 0;
+        let result = visit_leaves(&src, |leaf| {
+            count += 1;
+            assert!(std::ptr::eq(
+                leaf,
+                &src[prefix.len()..prefix.len() + callout.len()]
+            ));
+            ControlFlow::Break(())
+        });
+        assert!(result.is_break());
+        assert_eq!(count, 1);
+    }
+
+    #[test]
     fn generated_mixed_documents_roundtrip_byte_exact() {
+        fn tree_leaves<'a>(nodes: &'a [Node], out: &mut Vec<&'a str>) {
+            for node in nodes {
+                match node {
+                    Node::Leaf { text, .. } => out.push(text),
+                    Node::Container { children, .. } => tree_leaves(children, out),
+                }
+            }
+        }
+
         const FRAGMENTS: &[&str] = &[
             "plain text\n",
             "\r\n",
@@ -813,7 +870,17 @@ mod tests {
                     .wrapping_add(1);
                 src.push_str(FRAGMENTS[state as usize % FRAGMENTS.len()]);
             }
-            assert_eq!(serialize_impl(&parse_block_impl(&src)), src, "case {case}");
+            let tree = parse_block_impl(&src);
+            assert_eq!(serialize_impl(&tree), src, "case {case}");
+            let mut expected = Vec::new();
+            tree_leaves(&tree.children, &mut expected);
+            let mut observed = Vec::new();
+            let result = visit_leaves(&src, |leaf| {
+                observed.push(leaf);
+                ControlFlow::Continue(())
+            });
+            assert!(result.is_continue());
+            assert_eq!(observed, expected, "case {case}");
         }
     }
 

@@ -10,12 +10,19 @@ import { micaLivePreview } from "./cm/micaLivePreview";
 import { registerReadingRenderer } from "./render/readingRenderer";
 import { VersionEngine } from "./version/engine";
 import { ensureBlockIds, ensureNoteId } from "./identity/identity";
-import { repair } from "./identity/reconcile";
+import { repair, type RepairReport } from "./identity/reconcile";
 import { VersionsModal } from "./ui/versionsModal";
 import { MicaApi } from "./api/mica";
 import { createBlockSource } from "./api/blockSource";
 import { migrateFile, migrateVault, type MigrateFileReport } from "./migrate/migrate";
-import { DEFAULT_SETTINGS, MicaSettingTab, type MicaSettings } from "./settings";
+import { applyPreference, DEFAULT_SETTINGS, MicaSettingTab, SETTING_LIFECYCLES, type MicaSettings } from "./settings";
+import {
+	awaitSettingsWrites,
+	SettingsPersistence,
+	type SettingsEdit,
+	type SettingsWritePreflight,
+	type ToolbarEdit,
+} from "./settingsPersistence";
 import { setToolbarConfig } from "./ui/toolSpec";
 import { disposeToolbarUi } from "./ui/toolbarView";
 import type { BlockUi } from "./ui/blockShell";
@@ -25,6 +32,34 @@ import { invalidateResponsiveActionStrips } from "./ui/responsiveActionStrip";
 import { normalizeHiddenSectionActions } from "./ui/sectionActionPrefs";
 import { normalizeDockActionLayout } from "./ui/dockConfig";
 
+type RepairTrigger = "startup" | "command";
+
+function repairNotice(report: RepairReport, trigger: RepairTrigger): string | null {
+	const counts: Record<RepairReport["actions"][number]["kind"], number> = {
+		"orphan-block": 0,
+		"orphan-sidecar": 0,
+		"duplicate-block": 0,
+	};
+	for (const action of report.actions) counts[action.kind]++;
+
+	const details: string[] = [];
+	const add = (count: number, singular: string, plural: string): void => {
+		if (count) details.push(`${count} ${count === 1 ? singular : plural}`);
+	};
+	add(report.conflicted.length, "history conflict", "history conflicts");
+	add(counts["orphan-sidecar"], "missing block still has saved history", "missing blocks still have saved history");
+	add(counts["duplicate-block"], "duplicate block ID detected", "duplicate block IDs detected");
+	add(report.forked.length, "block forked", "blocks forked");
+	add(report.rehomed.length, "history rehomed", "histories rehomed");
+	add(report.buried.length, "history archived", "histories archived");
+
+	// A block can be new, or the note may have arrived without its history.
+	// The index cannot tell which. Report the fact on request, not a startup error.
+	if (trigger === "startup") return details.length ? `Mica history: ${details.join("; ")}.` : null;
+	add(counts["orphan-block"], "block without recorded history", "blocks without recorded history");
+	return `Mica repair: ${details.join("; ") || "no changes needed"}.`;
+}
+
 /**
  * Mica plugin entry point. Wires the WASM core, the three-mode renderer, the
  * versioning engine, settings, and the scriptable API + agent bridge.
@@ -33,14 +68,18 @@ export default class MicaPlugin extends Plugin {
 	engine!: VersionEngine;
 	api!: MicaApi;
 	settings!: MicaSettings;
+	settingTab!: MicaSettingTab;
 	/** Per-block UI state (active tab per group + a pending focus target), keyed
 	 * by block id/position so it survives the widget rebuild after each edit. */
 	readonly micaUi = new Map<string, BlockUi>();
 
 	private startup: AbortController | null = null;
+	private preferences?: SettingsPersistence;
+	private storageRequests = Promise.resolve();
 
 	onload(): void {
 		this.startup?.abort();
+		this.preferences?.close();
 		const startup = new AbortController();
 		this.startup = startup;
 		// Vault discovery is incomplete during onload. Do not pin absent routing
@@ -58,18 +97,37 @@ export default class MicaPlugin extends Plugin {
 
 	private async initialize(guard: () => void): Promise<void> {
 		await initCore();
+		await awaitSettingsWrites(this.app.vault);
 		guard();
 		const settings = (await this.loadData()) as Partial<MicaSettings> | null;
 		guard();
-		this.settings = Object.assign({}, DEFAULT_SETTINGS, settings);
+		this.settings = structuredClone(Object.assign({}, DEFAULT_SETTINGS, settings));
+		// A null legacy catalog is an empty one for both the writer and native Settings indexing.
+		this.settings.customTools ??= [];
+		let preferencesLive = false;
+		this.preferences = new SettingsPersistence(
+			this.app.vault,
+			this.settings,
+			(next) => this.saveData(next),
+			(restored) => {
+				if (!preferencesLive) return;
+				const lifecycle = new Map(restored.map((key) => [SETTING_LIFECYCLES[key], key]));
+				try {
+					for (const key of lifecycle.values()) applyPreference(this, key);
+				} finally {
+					this.settingTab.restoreControls(restored);
+				}
+			},
+		);
 		await initializeStorageLocation(this, guard);
 		guard();
-		const customConfig = normalizeCustomToolConfig(this.settings.customTools ?? [], this.settings.toolbarLayout);
+		const customConfig = normalizeCustomToolConfig(this.settings.customTools, this.settings.toolbarLayout);
 		const sectionActionConfig = normalizeHiddenSectionActions(this.settings.hiddenSectionActions);
 		const dockActionLayout = normalizeDockActionLayout(this.settings.dockActionLayout);
 		const dockConfigChanged = JSON.stringify(dockActionLayout) !== JSON.stringify(this.settings.dockActionLayout);
 		this.settings.customTools = customConfig.customTools;
-		this.settings.toolbarLayout = customConfig.toolbarLayout;
+		// An unchanged layout already shares separator identities with the writer.
+		if (customConfig.changed) this.settings.toolbarLayout = customConfig.toolbarLayout;
 		this.settings.hiddenSectionActions = sectionActionConfig.hidden;
 		this.settings.dockActionLayout = dockActionLayout;
 		if (customConfig.changed || sectionActionConfig.changed || dockConfigChanged) await this.saveSettings();
@@ -84,6 +142,8 @@ export default class MicaPlugin extends Plugin {
 		this.applyStyleVars();
 		this.applyToolbarConfig();
 		this.engine = new VersionEngine(this);
+		this.settingTab = new MicaSettingTab(this);
+		preferencesLive = true;
 		this.register(installQuickEditGlobalListeners());
 		this.register(disposeToolbarUi);
 		this.api = new MicaApi(this);
@@ -93,7 +153,7 @@ export default class MicaPlugin extends Plugin {
 		registerReadingRenderer(this);
 		this.registerEditorExtension(micaLivePreview(this));
 		this.registerEditorExtension(micaSourceHighlight());
-		this.addSettingTab(new MicaSettingTab(this));
+		this.addSettingTab(this.settingTab);
 
 		this.registerEvent(
 			this.app.vault.on("modify", (file) => {
@@ -121,7 +181,7 @@ export default class MicaPlugin extends Plugin {
 		this.registerEvent(this.app.vault.on("delete", (file) => this.engine.forgetFile(file.path)));
 
 		this.app.workspace.onLayoutReady(() => {
-			if (this.settings.reconcileOnLoad) void this.reconcileOnLoad();
+			if (this.settings.reconcileOnLoad) void this.runRepair("startup");
 		});
 
 		this.addCommand({
@@ -189,7 +249,7 @@ export default class MicaPlugin extends Plugin {
 		this.addCommand({
 			id: "repair",
 			name: "Repair history (reconcile)",
-			callback: () => void this.runRepair(),
+			callback: () => void this.runRepair("command"),
 		});
 		this.addCommand({
 			id: "run-instruction",
@@ -224,6 +284,8 @@ export default class MicaPlugin extends Plugin {
 	onunload(): void {
 		this.startup?.abort();
 		this.startup = null;
+		this.storageRequests = Promise.resolve();
+		this.preferences?.close();
 		this.api?.dispose();
 		this.engine?.dispose();
 		delete (window as unknown as { mica?: MicaApi }).mica;
@@ -248,25 +310,58 @@ export default class MicaPlugin extends Plugin {
 	}
 
 	changeStorageFolder(draft: string): Promise<void> {
-		return requestStorageFolder(this, draft);
+		// Apply can be pressed again in a replacement Settings view. Order the
+		// locator checks too, not just the writes that follow those checks.
+		const lifetime = this.settingsLifetime;
+		const request = this.storageRequests.then(() => {
+			if (lifetime !== this.settingsLifetime) throw new Error("Mica: settings are no longer active");
+			return requestStorageFolder(this, draft);
+		});
+		this.storageRequests = request.catch(() => undefined);
+		return request;
 	}
 
-	async saveSettings(): Promise<void> {
-		await this.saveData(this.settings);
+	get settingsLifetime(): AbortSignal | null {
+		return this.preferences?.active ? (this.startup?.signal ?? null) : null;
+	}
+
+	saveSettings(update?: SettingsEdit, preflight?: SettingsWritePreflight): Promise<void> {
+		return (
+			this.preferences?.submit(update, preflight) ?? Promise.reject(new Error("Mica: settings are not active"))
+		);
+	}
+
+	readAcceptedSetting<K extends keyof MicaSettings>(key: K): MicaSettings[K] {
+		return this.preferences ? this.preferences.readAccepted(key) : structuredClone(this.settings[key]);
+	}
+
+	get toolbarSettingsRows() {
+		return this.preferences?.toolbar ?? [];
+	}
+
+	get acceptedToolbarSettingsRows() {
+		return this.preferences?.acceptedToolbar ?? [];
+	}
+
+	saveToolbarSettings(edit: ToolbarEdit): Promise<void> {
+		return this.preferences?.submitToolbar(edit) ?? Promise.reject(new Error("Mica: settings are not active"));
 	}
 
 	/** Push the editor-toolbar configuration (layout, defaults, custom buttons). */
 	applyToolbarConfig(): void {
+		const lifetime = this.settingsLifetime;
 		setToolbarConfig({
 			layout: this.settings.toolbarLayout,
 			defaults: this.settings.toolbarDefaults,
 			customs: this.settings.customTools,
 			onDefaultChange: (groupId, variantId) => {
-				this.settings.toolbarDefaults[groupId] = variantId;
+				if (!lifetime || lifetime.aborted) return;
+				void this.saveSettings((draft) => {
+					draft.toolbarDefaults[groupId] = variantId;
+				});
 				// Repaint the same default in every mounted toolbar without replacing
 				// any editor document or undo history.
 				this.applyToolbarConfig();
-				void this.saveSettings();
 			},
 		});
 		invalidateResponsiveActionStrips();
@@ -316,11 +411,17 @@ export default class MicaPlugin extends Plugin {
 			liveSyntax: s.editorLiveSyntaxStyling,
 		});
 		this.applyNextOpenSettings();
+		const lifetime = this.settingsLifetime;
 		registerViewPrefsPersistence((p) => {
-			this.settings.editorLineNumbers = p.lineNumbers;
-			this.settings.editorWhitespace = p.whitespace;
-			this.settings.editorLiveSyntaxStyling = p.liveSyntax;
-			void this.saveSettings();
+			if (!lifetime || lifetime.aborted) return;
+			const lines = this.settings.editorLineNumbers !== p.lineNumbers;
+			const whitespace = this.settings.editorWhitespace !== p.whitespace;
+			const syntax = this.settings.editorLiveSyntaxStyling !== p.liveSyntax;
+			void this.saveSettings((draft) => {
+				if (lines) draft.editorLineNumbers = p.lineNumbers;
+				if (whitespace) draft.editorWhitespace = p.whitespace;
+				if (syntax) draft.editorLiveSyntaxStyling = p.liveSyntax;
+			});
 		});
 		document.dispatchEvent(new CustomEvent("mica-settings-change"));
 		invalidateResponsiveActionStrips();
@@ -337,19 +438,6 @@ export default class MicaPlugin extends Plugin {
 		set("--mica-editor-max-height", `${s.editorMaxHeightPx}px`);
 		set("--mica-long-dock-custom-background", s.dockCustomBackground);
 		set("--mica-long-dock-custom-foreground", s.dockCustomForeground);
-	}
-
-	private async reconcileOnLoad(): Promise<void> {
-		try {
-			const { actions, rehomed, conflicted, forked, buried } = await repair(this);
-			if (actions.length || rehomed.length || conflicted.length || forked.length || buried.length) {
-				new Notice(
-					`Mica: reconciled — ${rehomed.length} rehomed, ${forked.length} forked, ${buried.length} buried, ${conflicted.length} conflict(s), ${actions.length} issue(s).`,
-				);
-			}
-		} catch (error) {
-			this.noticeFailure("reconcile history on startup", error);
-		}
 	}
 
 	private async prepareActiveNote(): Promise<void> {
@@ -399,14 +487,12 @@ export default class MicaPlugin extends Plugin {
 		new VersionsModal(this, file, block.id).open();
 	}
 
-	private async runRepair(): Promise<void> {
+	private async runRepair(trigger: RepairTrigger): Promise<void> {
 		try {
-			const report = await repair(this);
-			new Notice(
-				`Mica repair: ${report.rehomed.length} rehomed, ${report.forked.length} forked, ${report.buried.length} buried, ${report.conflicted.length} conflict(s), ${report.actions.length} issue(s).`,
-			);
+			const message = repairNotice(await repair(this), trigger);
+			if (message) new Notice(message);
 		} catch (error) {
-			this.noticeFailure("repair history", error);
+			this.noticeFailure(trigger === "startup" ? "reconcile history on startup" : "repair history", error);
 		}
 	}
 

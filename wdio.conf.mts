@@ -1,30 +1,40 @@
 import * as path from "node:path";
 
-type E2eProfile = "default" | "minimum" | "mobile" | "desktop-latest";
+const PROFILES = ["default", "desktop-latest", "mobile", "mobile-replay", "minimum", "pinned"] as const;
+const DESKTOP_SPECS = "./tests/e2e/specs/**/*.e2e.ts";
+const TOUCH_SPECS = [
+	"./tests/e2e/mobile/10-navigation.e2e.ts",
+	"./tests/e2e/mobile/20-editing.e2e.ts",
+	"./tests/e2e/mobile/30-settings.e2e.ts",
+];
+type E2eProfile = (typeof PROFILES)[number];
 
-// Minimum-version qualification target; a target is not evidence of a completed run.
-const MINIMUM_APP_VERSION = "1.13.0";
-// Oldest compatible installer in the pinned launcher-index evidence documented
-// in RELEASING.md. This pin is a target, not evidence of a native test pass.
+// These older install-floor probes are optional. See RELEASING.md.
+const MINIMUM_APP_VERSION = "1.13.4";
+const MINIMUM_INSTALLER_VERSION = "1.5.8";
 const PINNED_INSTALLER_VERSION = "1.6.5";
 
 const requestedProfile = process.env.MICA_E2E_PROFILE ?? "default";
-if (!(["default", "minimum", "mobile", "desktop-latest"] as const).includes(requestedProfile as E2eProfile)) {
-	throw new Error(
-		`unknown MICA_E2E_PROFILE=${requestedProfile}; expected default, minimum, mobile, or desktop-latest`,
-	);
+const profile = PROFILES.find((candidate) => candidate === requestedProfile);
+if (!profile) {
+	throw new Error(`unknown MICA_E2E_PROFILE=${requestedProfile}; expected ${PROFILES.join(", ")}`);
 }
-const profile = requestedProfile as E2eProfile;
 
 function capabilityFor(selected: E2eProfile): WebdriverIO.Capabilities {
-	const latest = selected === "desktop-latest";
-	const mobile = selected === "mobile";
+	const older = selected === "minimum" || selected === "pinned";
+	const mobile = selected === "mobile" || selected === "mobile-replay";
+	const installer =
+		selected === "minimum"
+			? MINIMUM_INSTALLER_VERSION
+			: selected === "pinned"
+				? PINNED_INSTALLER_VERSION
+				: "latest";
 	return {
 		browserName: "obsidian",
-		browserVersion: latest ? "latest" : MINIMUM_APP_VERSION,
+		browserVersion: older ? MINIMUM_APP_VERSION : "latest",
 		"wdio:obsidianOptions": {
 			...(mobile ? { emulateMobile: true } : {}),
-			installerVersion: latest ? "latest" : PINNED_INSTALLER_VERSION,
+			installerVersion: installer,
 			plugins: ["."],
 			vault: "tests/e2e/vault",
 		},
@@ -43,14 +53,14 @@ function capabilityFor(selected: E2eProfile): WebdriverIO.Capabilities {
 /**
  * E2E harness: wdio-obsidian-service downloads a sandboxed Obsidian, installs
  * the built plugin (manifest.json + main.js + styles.css from the repo root),
- * and opens a throwaway copy of tests/e2e/vault. Specs assert plugin-owned
- * contracts (window.mica results, file contents, our own class names) — never
- * Obsidian's internal DOM.
+ * and opens a throwaway copy of tests/e2e/vault. The default desktop inventory
+ * remains intact. Mobile qualification has its own real-touch cases; optionally
+ * replay the desktop inventory on the same emulated host for diagnosis.
  */
 export const config: WebdriverIO.Config = {
 	runner: "local",
 	framework: "mocha",
-	specs: ["./tests/e2e/specs/**/*.e2e.ts"],
+	specs: profile === "mobile" ? TOUCH_SPECS : [DESKTOP_SPECS],
 	maxInstances: 1,
 	capabilities: [capabilityFor(profile)],
 	services: ["obsidian"],

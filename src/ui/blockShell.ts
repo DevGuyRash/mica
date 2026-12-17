@@ -59,6 +59,8 @@ import {
 } from "./dockScope";
 import { buildDockRuntimeSource, sourceWithDraft } from "./dockScopeRuntime";
 import { DockScopePicker } from "./dockScopePicker";
+import { mountTabNavigation, revealTabButton } from "./tabNavigation";
+import { pinPanel } from "./popoverPosition";
 
 /** The hooks a rendered block uses to mutate itself (Live Preview only). */
 export interface EditHooks {
@@ -95,6 +97,8 @@ export interface ChipInfo {
  */
 export interface BlockUi {
 	active: Map<string, number>;
+	/** View-only layout preference, keyed like active tabs; never serialized to the note. */
+	sideIndexes?: Set<string>;
 	reveal: Reveal | null;
 	draft: {
 		key: string;
@@ -119,6 +123,7 @@ export interface BlockUi {
 	appearanceOpen: boolean;
 	/** Current popover cleanup, including document listeners, across widget replacement. */
 	appearanceCleanup?: (endSession?: boolean) => void;
+	appearanceFocus?: string;
 	/** Folded sections/groups (keys: `r:<path>:<start>` and `n:<path>`). */
 	folded: Set<string>;
 	/** Persist the fold set (folds survive restarts). Set by the host. */
@@ -175,7 +180,7 @@ export interface RenderCtx {
 	/** Internal owner/pass split: repainting unloads every observer/listener
 	 * registered by the previous render before installing the next pass. */
 	renderPassOwner?: Component;
-	renderPass?: Component;
+	renderPass?: { current: Component };
 	/** Read-only history inspection: structural scopes remain navigable while
 	 * edit/copy/fold/drag chrome and external navigation stay suppressed. */
 	inspection?: {
@@ -298,6 +303,8 @@ function entityMenu(
 			!child.hasClass("mica-footer-spacer") &&
 			!child.hasClass("mica-nav-spacer"),
 	);
+	// Reserve both strips’ paddings and the gap before the fixed group tools.
+	const gutter = parent.hasClass("mica-tab-nav-sticky") || parent.hasClass("mica-region-tools") ? 24 : 8;
 	const tabBudget = parent.hasClass("mica-tab-chip") ? Math.max(0, parent.clientWidth - 48) : null;
 	const mounted = mountResponsiveActionStrip(parent, presented, {
 		app: ctx.app,
@@ -309,7 +316,7 @@ function entityMenu(
 		menuOnly: options?.menuOnly ?? ctx.entityActionLayout === "menu-only",
 		reservedWidth: () =>
 			tabBudget === null
-				? pinnedSiblings.reduce((width, element) => width + element.offsetWidth, 8)
+				? pinnedSiblings.reduce((width, element) => width + element.offsetWidth, gutter)
 				: Math.max(0, source.clientWidth - tabBudget),
 	});
 	ctx.component.register(mounted.destroy);
@@ -502,7 +509,11 @@ export function renderCst(cst: Cst, el: HTMLElement, ctx: RenderCtx): void {
 	if (!ctx.renderPassOwner) {
 		const pass = new Component();
 		ctx.component.addChild(pass);
-		renderCst(cst, el, { ...ctx, component: pass, renderPassOwner: ctx.component, renderPass: pass });
+		// The navigator can retain an earlier context between reveals. Every
+		// pass uses the same slot so that context still unloads the active pass.
+		const renderPass = ctx.renderPass ?? { current: pass };
+		renderPass.current = pass;
+		renderCst(cst, el, { ...ctx, component: pass, renderPassOwner: ctx.component, renderPass });
 		return;
 	}
 	el.addClass("mica");
@@ -729,10 +740,11 @@ function renderHeader(cst: Cst, el: HTMLElement, ctx: RenderCtx): HTMLElement | 
 	const fallbackName = displayBlockName(null, presentation);
 	const displayName = displayBlockName(name, presentation);
 	const nameBtn = head.createEl("button", {
-		cls: `mica-head-name ${name.trim() ? "" : "is-unnamed"}`,
-		text: displayName,
-		attr: { type: "button", "aria-label": ctx.editable ? "Rename block" : "Block name" },
+		cls: `clickable-icon mica-head-name ${name.trim() ? "" : "is-unnamed"}`,
+		attr: { type: "button", "aria-label": ctx.editable ? "Rename block" : "Block name", title: displayName },
 	});
+	nameBtn.createSpan({ cls: "mica-head-caption", text: displayName });
+	nameBtn.disabled = !ctx.editable;
 	if (ctx.editable) {
 		nameBtn.addEventListener("click", () => {
 			const input = head.createEl("input", {
@@ -804,6 +816,7 @@ function renderHeader(cst: Cst, el: HTMLElement, ctx: RenderCtx): HTMLElement | 
 		attr: { "aria-label": ctx.editable ? "Editable (Live Preview)" : "Read-only view" },
 	});
 	setIcon(modeIco, ctx.editable ? "pencil" : "book-open");
+	modeIco.createSpan({ cls: "mica-head-mode-label", text: ctx.editable ? "Live Preview" : "Reading" });
 
 	entityMenu(
 		head,
@@ -1134,15 +1147,42 @@ function regionCopyControl(target: RegionTarget, ctx?: RenderCtx): CopyControl {
 }
 
 function rerender(cst: Cst, el: HTMLElement, ctx: RenderCtx): void {
-	if (ctx.renderPass && ctx.renderPassOwner) ctx.renderPassOwner.removeChild(ctx.renderPass);
+	if (ctx.renderPass && ctx.renderPassOwner) ctx.renderPassOwner.removeChild(ctx.renderPass.current);
 	el.empty();
 	el.removeClass("is-collapsed");
 	renderCst(cst, el, {
 		...ctx,
 		component: ctx.renderPassOwner ?? ctx.component,
 		renderPassOwner: undefined,
-		renderPass: undefined,
 	});
+}
+
+/** Responsive actions may live in the overflow menu. Use its button as
+ * the return point if the direct action is hidden or was rebuilt. */
+function blockToolAnchor(root: HTMLElement, id: "navigator" | "appearance"): () => HTMLElement {
+	const focused = root.ownerDocument.activeElement as HTMLElement | null;
+	const original = focused?.matches(`[data-mica-action="${id}"], [data-mica-dock-action="${id}"]`) ? focused : null;
+	// Unfolding can replace the header while the navigator remains open.
+	return () => {
+		if (original?.getClientRects().length) return original;
+		const primary = root.querySelector<HTMLElement>(`.mica-head [data-mica-action="${id}"]`);
+		if (primary?.getClientRects().length) return primary;
+		return root.querySelector<HTMLElement>('.mica-head [data-mica-responsive-role="overflow"]') ?? root;
+	};
+}
+
+function panelHeading(panel: HTMLElement, title: string, closeLabel: string, onClose: () => void): HTMLElement {
+	panel.setAttribute("role", "dialog");
+	panel.setAttribute("aria-label", title);
+	const head = panel.createDiv({ cls: "mica-panel-head" });
+	head.createSpan({ text: title });
+	const close = iconButton(head, "mica-head-btn mica-panel-close", "x", closeLabel);
+	close.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+	close.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		onClose();
+	});
+	return close;
 }
 
 /** The tree popover: jump to any tab/cell; shows per-tab word counts. */
@@ -1158,6 +1198,17 @@ interface NavRow {
 	parentLen: number;
 	revealKind: string;
 	el: HTMLElement;
+	parent?: NavRow;
+	branch?: { toggle: HTMLButtonElement; group: HTMLElement; label: string };
+}
+
+interface NavInteraction {
+	list: HTMLElement;
+	cancel?: () => void;
+}
+
+function isVisibleNavRow(row: NavRow): boolean {
+	return row.el.isConnected && !row.el.closest(".mica-nav-children[hidden]");
 }
 
 /**
@@ -1165,33 +1216,29 @@ interface NavRow {
  * reveals (unfolding + switching tabs as needed); dragging a row reorders it
  * among its SIBLINGS — drop before a sibling, or after the parent's last row.
  */
-function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEvent): void {
+function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx): void {
 	closeActiveNavigator?.();
 	const ownerDocument = root.ownerDocument;
 	const ownerWindow = root.win;
-	const previousFocus = ownerDocument.activeElement as HTMLElement | null;
+	const anchor = blockToolAnchor(root, "navigator");
 	// Body-level + fixed: never clipped by the block, and it SURVIVES the
 	// block re-renders that reveal/unfold trigger — so it stays open while
 	// the user jumps between several targets. Outside click / Esc closes.
 	const pop = ownerDocument.body.createDiv({ cls: "mica-popover mica-navpop" });
-	pop.setAttribute("role", "dialog");
-	pop.setAttribute("aria-label", "Block navigator");
-	const anchor = root.getBoundingClientRect();
-	const clientX = e?.clientX ?? anchor.right;
-	const clientY = e?.clientY ?? anchor.top;
-	const left = Math.min(Math.max(8, clientX - 260), ownerWindow.innerWidth - 348);
-	const top = Math.min(clientY + 12, ownerWindow.innerHeight - 120);
-	pop.style.left = `${left}px`;
-	pop.style.top = `${top}px`;
-	pop.style.maxHeight = `${Math.max(120, ownerWindow.innerHeight - top - 16)}px`;
+	const close = panelHeading(pop, "Block navigator", "Close navigator", () => dismiss(true));
+	const tools = pop.createDiv({ cls: "mica-nav-tools" });
+	const tree = pop.createDiv({ cls: "mica-nav-list" });
+	const interaction: NavInteraction = { list: tree };
 	let closed = false;
-	const dismiss = (): void => {
+	const dismiss = (restore = false): void => {
 		if (closed) return;
 		closed = true;
+		interaction.cancel?.();
+		unpin();
 		pop.remove();
 		ownerDocument.removeEventListener("pointerdown", onOut, true);
 		ownerDocument.removeEventListener("keydown", onKey, true);
-		if (previousFocus?.isConnected) previousFocus.focus();
+		if (restore) anchor().focus({ preventScroll: true });
 		if (closeActiveNavigator === dismiss) closeActiveNavigator = null;
 	};
 	closeActiveNavigator = dismiss;
@@ -1203,7 +1250,7 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEve
 		if (ev.key === "Escape") {
 			ev.preventDefault();
 			ev.stopPropagation();
-			dismiss();
+			dismiss(true);
 		}
 	};
 	ownerDocument.addEventListener("pointerdown", onOut, true);
@@ -1217,20 +1264,110 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEve
 		section: "group",
 	};
 	const rows: NavRow[] = [];
+	let branchCount = 0;
+	let tabStop: NavRow | undefined;
 
-	const addRow = (depth: number, icon: string, label: string, count: number, nav: Omit<NavRow, "el">): void => {
-		const el = pop.createDiv({ cls: "mica-nav-row" });
-		el.style.paddingLeft = `${8 + depth * 16}px`;
+	const setTabStop = (row: NavRow, focus = false): void => {
+		if (tabStop !== row) {
+			if (tabStop) tabStop.el.tabIndex = -1;
+			row.el.tabIndex = 0;
+			tabStop = row;
+		}
+		if (focus) row.el.focus();
+	};
+	const setExpanded = (items: readonly NavRow[], expanded: boolean): void => {
+		const active = ownerDocument.activeElement;
+		const focusedRow = rows.find((row) => row.el === active || row.branch?.toggle === active);
+		for (const { branch } of items) {
+			if (!branch || branch.group.hidden === !expanded) continue;
+			branch.group.hidden = !expanded;
+			branch.toggle.setAttribute("aria-expanded", String(expanded));
+			branch.toggle.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} ${branch.label}`);
+		}
+		// If the current roving stop disappears, keep a visible entry into the
+		// list without moving focus away from the button that changed it.
+		let current = focusedRow ?? tabStop;
+		while (current && !isVisibleNavRow(current)) current = current.parent;
+		if (current) setTabStop(current, !!focusedRow && current !== focusedRow);
+	};
+	let selected: NavRow | undefined;
+	const activate = (row: NavRow): void => {
+		selected?.el.removeClass("is-current");
+		row.el.addClass("is-current");
+		selected = row;
+		revealNode(ctx, root, {
+			path: row.path,
+			kind: row.revealKind,
+			start: row.kind === "region" ? row.index : undefined,
+		});
+	};
+	const addRow = (
+		host: HTMLElement,
+		parent: NavRow | undefined,
+		depth: number,
+		icon: string,
+		label: string,
+		count: number,
+		nav: Omit<NavRow, "el" | "parent" | "branch">,
+	): NavRow => {
+		const entry = host.createDiv({ cls: "mica-nav-entry" });
+		entry.style.paddingInlineStart = `min(35%, ${depth * 14}px)`;
+		const el = entry.createDiv({ cls: "mica-nav-row", attr: { title: label, role: "button" } });
+		el.tabIndex = -1;
 		const ico = el.createSpan({ cls: "mica-nav-ico" });
 		setIcon(ico, icon);
 		el.createSpan({ cls: "mica-nav-label", text: label });
-		if (count) el.createSpan({ cls: "mica-nav-count", text: `${count}w` });
-		const row: NavRow = { ...nav, el };
+		if (count)
+			el.createSpan({
+				cls: "mica-nav-count",
+				text: `${count}w`,
+				attr: { "aria-label": `${count} word${count === 1 ? "" : "s"}` },
+			});
+		const row: NavRow = { ...nav, el, parent };
 		rows.push(row);
-		wireNavRow(row, rows, ctx, root, dismiss);
+		el.addEventListener("focus", () => setTabStop(row));
+		el.addEventListener("click", (ev) => {
+			// Assistive activation does not necessarily send pointer events.
+			if (ev.detail === 0 && isVisibleNavRow(row)) activate(row);
+		});
+		el.addEventListener("keydown", (ev) => {
+			let next: NavRow | undefined;
+			switch (ev.key) {
+				case "Enter":
+				case " ":
+					activate(row);
+					break;
+				case "ArrowLeft":
+					if (row.branch && !row.branch.group.hidden) setExpanded([row], false);
+					else next = row.parent;
+					break;
+				case "ArrowRight":
+					if (row.branch?.group.hidden) setExpanded([row], true);
+					else if (row.branch) next = rows[rows.indexOf(row) + 1];
+					break;
+				case "ArrowDown":
+				case "ArrowUp":
+				case "Home":
+				case "End": {
+					const visible = rows.filter(isVisibleNavRow);
+					if (ev.key === "Home") next = visible[0];
+					else if (ev.key === "End") next = visible.at(-1);
+					else next = visible[visible.indexOf(row) + (ev.key === "ArrowDown" ? 1 : -1)];
+					break;
+				}
+				default:
+					return;
+			}
+			ev.preventDefault();
+			if (next) setTabStop(next, true);
+		});
+		wireNavRow(row, rows, ctx, interaction, dismiss, () => activate(row));
+		return row;
 	};
 
 	const addSection = (
+		host: HTMLElement,
+		owner: NavRow | undefined,
 		parent: number[],
 		parentLen: number,
 		u: { start: number; end: number; md: string },
@@ -1252,7 +1389,7 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEve
 			label = foldSummary(u.md);
 			if (label.length > 34) label = `${label.slice(0, 34)}…`;
 		}
-		addRow(depth, icon, label, 0, {
+		addRow(host, owner, depth, icon, label, 0, {
 			kind: "region",
 			path: parent,
 			parentPath: parent,
@@ -1263,13 +1400,20 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEve
 		});
 	};
 
-	const walk = (nodes: MicaNode[], path: number[], depth: number, suppressDirectLeaves = false): void => {
+	const walk = (
+		host: HTMLElement,
+		owner: NavRow | undefined,
+		nodes: MicaNode[],
+		path: number[],
+		depth: number,
+		suppressDirectLeaves = false,
+	): void => {
 		let i = 0;
 		while (i < nodes.length) {
 			const n = nodes[i];
 			if (n.kind === "leaf") {
 				const units = leafUnits(nodes, i);
-				if (!suppressDirectLeaves) for (const u of units) addSection(path, nodes.length, u, depth);
+				if (!suppressDirectLeaves) for (const u of units) addSection(host, owner, path, nodes.length, u, depth);
 				i = units.length ? units[units.length - 1].end : i + 1;
 				continue;
 			}
@@ -1286,7 +1430,7 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEve
 					n.name === "section"
 						? `Combined section · ${foldSummary(serializeCst({ children: n.children }))}`
 						: display || n.name;
-				addRow(depth, ICONS[n.name] ?? "square", label, wordCount(n.children), {
+				const row = addRow(host, owner, depth, ICONS[n.name] ?? "square", label, wordCount(n.children), {
 					kind: "container",
 					path: p,
 					parentPath: path,
@@ -1294,141 +1438,150 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx, e?: MouseEve
 					parentLen: nodes.length,
 					revealKind: n.name,
 				});
+				const group = host.createDiv({ cls: "mica-nav-children", attr: { role: "group" } });
+				walk(group, row, n.children, p, depth + 1, n.name === "section");
+				if (group.childElementCount) {
+					group.id = `mica-nav-children-${++branchCount}`;
+					const entry = row.el.parentElement!;
+					entry.addClass("has-disclosure");
+					const toggle = iconButton(entry, "mica-nav-disclosure", "chevron-down", `Collapse ${label}`);
+					row.el.before(toggle);
+					toggle.setAttribute("aria-controls", group.id);
+					toggle.setAttribute("aria-expanded", "true");
+					row.branch = { toggle, group, label };
+					toggle.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+					toggle.addEventListener("click", (ev) => {
+						ev.stopPropagation();
+						setExpanded([row], group.hidden);
+					});
+				} else group.remove();
+			} else {
+				walk(host, owner, n.children, p, depth + 1);
 			}
-			walk(n.children, p, depth + 1, n.name === "section");
 			i++;
 		}
 	};
-	walk(cst.children, [], 0);
-	if (!rows.length) pop.createDiv({ cls: "mica-pop-empty", text: "Nothing here yet" });
-	else ownerWindow.requestAnimationFrame(() => rows[0]?.el.focus());
+	walk(tree, undefined, cst.children, [], 0);
+	if (branchCount) {
+		const addBulkAction = (name: string, action: string, expanded: boolean): void => {
+			const button = tools.createEl("button", {
+				cls: "mica-pop-seg",
+				text: name,
+				attr: { type: "button", "data-mica-nav-action": action },
+			});
+			button.addEventListener("click", () => setExpanded(rows, expanded));
+		};
+		addBulkAction("Collapse all", "collapse-all", false);
+		addBulkAction("Expand all", "expand-all", true);
+	} else tools.remove();
+	if (!rows.length) tree.createDiv({ cls: "mica-pop-empty", text: "Nothing here yet" });
+	else setTabStop(rows[0]);
+	const unpin = pinPanel(pop, anchor, "end");
+	ownerWindow.requestAnimationFrame(() => {
+		if (!closed) (rows[0]?.el ?? close).focus({ preventScroll: true });
+	});
 }
 
-/** Click = reveal; drag (5px threshold) = reorder among same-parent rows. */
-function wireNavRow(row: NavRow, rows: NavRow[], ctx: RenderCtx, root: HTMLElement, dismiss: () => void): void {
-	// A keyboard path for the one structural affordance that lacked one:
-	// Tab reaches rows, Enter/Space reveals, arrows walk the tree.
-	row.el.setAttribute("role", "button");
-	row.el.tabIndex = rows.length === 1 ? 0 : -1;
-	row.el.addEventListener("keydown", (ke: KeyboardEvent) => {
-		if (ke.key === "Enter" || ke.key === " ") {
-			ke.preventDefault();
-			for (const r of rows) r.el.removeClass("is-current");
-			row.el.addClass("is-current");
-			revealNode(ctx, root, {
-				path: row.path,
-				kind: row.revealKind,
-				start: row.kind === "region" ? row.index : undefined,
-			});
-			return;
-		}
-		if (ke.key === "ArrowDown" || ke.key === "ArrowUp") {
-			ke.preventDefault();
-			const i = rows.indexOf(row);
-			const next = rows[i + (ke.key === "ArrowDown" ? 1 : -1)]?.el;
-			if (next) {
-				row.el.tabIndex = -1;
-				next.tabIndex = 0;
-				next.focus();
-			}
-		}
-		if (ke.key === "Home" || ke.key === "End") {
-			ke.preventDefault();
-			const next = ke.key === "Home" ? rows[0]?.el : rows.at(-1)?.el;
-			if (next) {
-				row.el.tabIndex = -1;
-				next.tabIndex = 0;
-				next.focus();
-			}
-		}
-	});
+/** A press starts one gesture in the navigator's own window. */
+function wireNavRow(
+	row: NavRow,
+	rows: NavRow[],
+	ctx: RenderCtx,
+	interaction: NavInteraction,
+	dismiss: () => void,
+	reveal: () => void,
+): void {
 	row.el.addEventListener("pointerdown", (down: PointerEvent) => {
-		if (down.button !== 0) return;
+		if (down.button !== 0 || interaction.cancel) return;
 		down.preventDefault();
-		const startX = down.clientX;
-		const startY = down.clientY;
+		const owner = row.el.win;
+		const { list } = interaction;
+		type Target = { row: NavRow; after: boolean };
+		type Bounds = Pick<DOMRect, "left" | "right" | "top" | "bottom">;
 		let dragging = false;
-		let target: { row: NavRow; after: boolean } | null = null;
-		const pk = row.parentPath.join(".");
-		const siblings = rows.filter((r) => r.parentPath.join(".") === pk);
-		const last = siblings[siblings.length - 1];
-
-		const clearMarks = (): void => {
-			for (const r of siblings) r.el.removeClass("mica-nav-dropbefore", "mica-nav-dropafter");
+		let marked: Target | null = null;
+		const parent = row.parentPath.join(".");
+		const siblings = rows.filter((candidate) => candidate.parentPath.join(".") === parent);
+		const last = siblings.at(-1);
+		const inside = (ev: PointerEvent, box: Bounds): boolean =>
+			ev.clientX >= box.left && ev.clientX <= box.right && ev.clientY >= box.top && ev.clientY <= box.bottom;
+		const viewport = (): Bounds => {
+			const box = list.getBoundingClientRect();
+			const left = box.left + list.clientLeft;
+			const top = box.top + list.clientTop;
+			return { left, top, right: left + list.clientWidth, bottom: top + list.clientHeight };
 		};
-		const isNoop = (t: { row: NavRow; after: boolean }): boolean => {
-			const toIndex = t.after ? t.row.parentLen : t.row.index;
-			if (row.kind === "region") return toIndex >= row.index && toIndex <= (row.end ?? row.index);
-			return toIndex === row.index || toIndex === row.index + 1;
+		const mark = (target: Target | null): void => {
+			marked?.row.el.removeClass("mica-nav-dropbefore", "mica-nav-dropafter");
+			marked = target;
+			target?.row.el.addClass(target.after ? "mica-nav-dropafter" : "mica-nav-dropbefore");
 		};
-
-		const home = row.el.getBoundingClientRect();
+		const targetAt = (ev: PointerEvent): Target | null => {
+			const clip = viewport();
+			if (!inside(ev, clip) || inside(ev, row.el.getBoundingClientRect())) return null;
+			let best: Target | null = null;
+			let bestDistance = Number.POSITIVE_INFINITY;
+			for (const candidate of siblings) {
+				if (!isVisibleNavRow(candidate)) continue;
+				const box = candidate.el.getBoundingClientRect();
+				if (box.bottom <= clip.top || box.top >= clip.bottom) continue;
+				const after = candidate === last && ev.clientY > box.top + box.height / 2;
+				const toIndex = after ? candidate.parentLen : candidate.index;
+				if (
+					row.kind === "region"
+						? toIndex >= row.index && toIndex <= (row.end ?? row.index)
+						: toIndex === row.index || toIndex === row.index + 1
+				)
+					continue;
+				const gap = after ? box.bottom : box.top;
+				if (gap < clip.top || gap > clip.bottom) continue;
+				const distance = Math.abs(ev.clientY - gap);
+				if (distance < bestDistance) {
+					bestDistance = distance;
+					best = { row: candidate, after };
+				}
+			}
+			return best;
+		};
 		const move = (ev: PointerEvent): void => {
+			if (ev.pointerId !== down.pointerId) return;
 			if (!dragging) {
-				if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
+				if (Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) < 5) return;
 				dragging = true;
 				row.el.addClass("mica-nav-dragging");
 			}
-			clearMarks();
-			target = null;
-			// Home zone: wiggling within the row's own bounds offers nothing.
-			if (
-				ev.clientX >= home.left &&
-				ev.clientX <= home.right &&
-				ev.clientY >= home.top &&
-				ev.clientY <= home.bottom
-			)
-				return;
-			let bestDist = Number.POSITIVE_INFINITY;
-			for (const r of siblings) {
-				const rect = r.el.getBoundingClientRect();
-				const mid = rect.top + rect.height / 2;
-				const after = r === last && ev.clientY > mid;
-				const cand = { row: r, after };
-				if (isNoop(cand)) continue;
-				const gapY = after ? rect.bottom : rect.top;
-				const dist = Math.abs(ev.clientY - gapY);
-				if (dist < bestDist) {
-					bestDist = dist;
-					target = cand;
-				}
-			}
-			if (target) target.row.el.addClass(target.after ? "mica-nav-dropafter" : "mica-nav-dropbefore");
+			mark(targetAt(ev));
 		};
-		const onEsc = (ke: KeyboardEvent): void => {
-			if (ke.key !== "Escape") return;
-			ke.preventDefault();
-			ke.stopPropagation();
-			window.removeEventListener("pointermove", move, true);
-			window.removeEventListener("pointerup", up, true);
-			window.removeEventListener("pointercancel", up, true);
-			window.removeEventListener("keydown", onEsc, true);
-			clearMarks();
+		const cleanup = (): void => {
+			owner.removeEventListener("pointermove", move, true);
+			owner.removeEventListener("pointerup", up, true);
+			owner.removeEventListener("pointercancel", up, true);
+			owner.removeEventListener("keydown", onEsc, true);
+			owner.removeEventListener("blur", cleanup);
 			row.el.removeClass("mica-nav-dragging");
-			dragging = false;
-			target = null;
+			mark(null);
+			interaction.cancel = undefined;
 		};
-		window.addEventListener("keydown", onEsc, true);
+		const onEsc = (ev: KeyboardEvent): void => {
+			if (ev.key !== "Escape") return;
+			ev.preventDefault();
+			ev.stopPropagation();
+			cleanup();
+		};
 		const up = (ev: PointerEvent): void => {
-			window.removeEventListener("pointermove", move, true);
-			window.removeEventListener("pointerup", up, true);
-			window.removeEventListener("pointercancel", up, true);
-			window.removeEventListener("keydown", onEsc, true);
-			clearMarks();
-			row.el.removeClass("mica-nav-dragging");
+			if (ev.pointerId !== down.pointerId) return;
+			const released = ev.type === "pointerup" && isVisibleNavRow(row) && inside(ev, viewport());
+			const target = marked;
+			const fresh = released && dragging ? targetAt(ev) : null;
+			cleanup();
+			if (!released) return;
 			if (!dragging) {
-				// Plain click: reveal (unfold + switch tabs) but STAY OPEN —
-				// the user may want to jump to several things in a row.
-				for (const r of rows) r.el.removeClass("is-current");
-				row.el.addClass("is-current");
-				revealNode(ctx, root, {
-					path: row.path,
-					kind: row.revealKind,
-					start: row.kind === "region" ? row.index : undefined,
-				});
+				if (inside(ev, row.el.getBoundingClientRect())) reveal();
 				return;
 			}
-			if (ev.type !== "pointerup" || !target) return;
+			// Only commit the visible gap that was presented during the drag.
+			// Scrolling or releasing outside can invalidate it without a move.
+			if (!target || fresh?.row !== target.row || fresh.after !== target.after) return;
 			const toIndex = target.after ? target.row.parentLen : target.row.index;
 			dismiss();
 			if (row.kind === "region") {
@@ -1449,9 +1602,12 @@ function wireNavRow(row: NavRow, rows: NavRow[], ctx: RenderCtx, root: HTMLEleme
 				});
 			}
 		};
-		window.addEventListener("pointermove", move, true);
-		window.addEventListener("pointerup", up, true);
-		window.addEventListener("pointercancel", up, true);
+		interaction.cancel = cleanup;
+		owner.addEventListener("pointermove", move, true);
+		owner.addEventListener("pointerup", up, true);
+		owner.addEventListener("pointercancel", up, true);
+		owner.addEventListener("keydown", onEsc, true);
+		owner.addEventListener("blur", cleanup);
 	});
 }
 
@@ -1479,16 +1635,16 @@ function revealNode(ctx: RenderCtx, root: HTMLElement, spec: RevealSpec): void {
 	// Folded ancestors (or a folded target) hide the destination entirely —
 	// unfold first, re-render, THEN locate elements in the fresh DOM.
 	if (ctx.ui) {
+		const wasCollapsed = ctx.ui.collapsed;
+		ctx.ui.collapsed = false;
 		let changed = false;
 		for (let depth = 1; depth <= spec.path.length; depth++) {
 			if (ctx.ui.folded.delete(nodeFoldKey(spec.path.slice(0, depth)))) changed = true;
 		}
 		if (spec.kind !== "region" && ctx.ui.folded.delete(nodeFoldKey(spec.path))) changed = true;
 		if (spec.start !== undefined && ctx.ui.folded.delete(regionFoldKey(spec.path, spec.start))) changed = true;
-		if (changed) {
-			ctx.ui.persistFolds?.();
-			ctx.rerenderBlock?.();
-		}
+		if (changed) ctx.ui.persistFolds?.();
+		if (wasCollapsed || changed) ctx.rerenderBlock?.();
 	}
 	// Activate the ancestor tab chain (chips carry their comma-joined path).
 	for (let depth = 1; depth <= spec.path.length; depth++) {
@@ -1583,6 +1739,7 @@ function resolveAccentHex(el: HTMLElement): string {
 }
 
 function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackComponent = true): void {
+	const ownerDocument = el.ownerDocument;
 	const existing = el.querySelector<HTMLElement & { micaClose?: (endSession?: boolean) => void }>(".mica-appearance");
 	if (existing) {
 		existing.micaClose?.();
@@ -1596,15 +1753,24 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 	};
 	// Every close path releases the document listener — a segment click must
 	// not leave it armed until the next stray pointerdown.
+	const anchor = blockToolAnchor(el, "appearance");
 	let closed = false;
 	const done = (endSession = true): void => {
 		if (closed) return;
 		closed = true;
-		if (endSession && ctx.ui) ctx.ui.appearanceOpen = false;
+		if (endSession && ctx.ui) {
+			ctx.ui.appearanceOpen = false;
+			ctx.ui.appearanceFocus = undefined;
+		}
 		if (ctx.ui?.appearanceCleanup === done) ctx.ui.appearanceCleanup = undefined;
+		unpin();
 		pop.remove();
-		document.removeEventListener("pointerdown", onOut, true);
-		document.removeEventListener("keydown", onEsc, true);
+		ownerDocument.removeEventListener("pointerdown", onOut, true);
+		ownerDocument.removeEventListener("keydown", onEsc, true);
+	};
+	const returnToBlock = (): void => {
+		done();
+		anchor().focus({ preventScroll: true });
 	};
 	pop.micaClose = done;
 	if (ctx.ui) ctx.ui.appearanceCleanup = done;
@@ -1618,13 +1784,14 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 		if (ev.key === "Escape") {
 			ev.preventDefault();
 			ev.stopPropagation();
-			done();
+			returnToBlock();
 		}
 	}
-	document.addEventListener("pointerdown", onOut, true);
-	document.addEventListener("keydown", onEsc, true);
+	ownerDocument.addEventListener("pointerdown", onOut, true);
+	ownerDocument.addEventListener("keydown", onEsc, true);
 
-	pop.createDiv({ cls: "mica-appearance-title", text: "This block's appearance" });
+	const close = panelHeading(pop, "Block appearance", "Close appearance", returnToBlock);
+	let focus: HTMLElement | undefined;
 
 	// Accent. An override here SHADOWS the global setting for this block —
 	// say so explicitly, or the global control looks broken.
@@ -1637,7 +1804,8 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 			text: "Local",
 			attr: { title: "This block overrides the global accent" },
 		});
-	const color = accentRow.createEl("input", { attr: { type: "color" } });
+	const color = accentRow.createEl("input", { attr: { type: "color", "aria-label": "Block accent" } });
+	if (ctx.ui?.appearanceFocus === "accent") focus = color;
 	color.value = ctx.blockAttrs?.["accent"] ?? resolveAccentHex(el);
 	color.addEventListener("change", () => setAppearanceAttr(el, ctx, "accent", color.value));
 	const clearAccent = iconButton(
@@ -1663,6 +1831,7 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 				text,
 				attr: { type: "button", "aria-pressed": String(cur === value) },
 			});
+			if (ctx.ui?.appearanceFocus === key && cur === value) focus = b;
 			b.addEventListener("click", () => {
 				setAppearanceAttr(el, ctx, key, value || null);
 			});
@@ -1694,11 +1863,21 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 			text: "Local",
 			attr: { title: "This block overrides the global radius" },
 		});
-	const slider = radiusRow.createEl("input", { attr: { type: "range", min: "0", max: "20", step: "1" } });
+	const slider = radiusRow.createEl("input", {
+		attr: { type: "range", "aria-label": "Corner radius", min: "0", max: "20", step: "1" },
+	});
 	// Seed from the EFFECTIVE radius (the block override, else the resolved
 	// global) — a literal default would misrepresent unoverridden blocks.
 	const effectiveRadius = parseFloat(getComputedStyle(el).getPropertyValue("--mica-radius"));
 	slider.value = ctx.blockAttrs?.["radius"] ?? String(Number.isFinite(effectiveRadius) ? effectiveRadius : 10);
+	if (ctx.ui?.appearanceFocus === "radius") focus = slider;
+	const readout = radiusRow.createSpan({ cls: "mica-radius-value" });
+	function showRadius(): void {
+		readout.setText(slider.value + " px");
+		slider.setAttribute("aria-valuetext", slider.value + " pixels");
+	}
+	showRadius();
+	slider.addEventListener("input", showRadius);
 	slider.addEventListener("change", () => setAppearanceAttr(el, ctx, "radius", slider.value));
 	const clearRadius = iconButton(
 		radiusRow,
@@ -1710,7 +1889,18 @@ function openAppearance(el: HTMLElement, ctx: RenderCtx, resume = false, trackCo
 
 	pop.createDiv({
 		cls: "mica-appearance-hint",
-		text: "Saved into this block's header — travels with the note.",
+		text: "Saved in this note. Theme follows your Mica settings.",
+	});
+	// Keep the panel inside the owning widget for attribute updates and teardown,
+	// but above its clipped content when the host WebView supports the top layer.
+	if (typeof pop.showPopover === "function" && pop.isConnected) {
+		pop.setAttribute("popover", "manual");
+		pop.showPopover();
+	}
+	const unpin = pinPanel(pop, anchor, "end");
+	const initial = focus ?? close;
+	el.win.requestAnimationFrame(() => {
+		if (!closed && (!resume || focus)) initial.focus({ preventScroll: true });
 	});
 }
 
@@ -1721,6 +1911,7 @@ function setAppearanceAttr(el: HTMLElement, ctx: RenderCtx, key: string, value: 
 	else next[key] = value;
 	ctx.blockAttrs = next;
 	const blockId = el.dataset.micaBlockId;
+	if (ctx.ui) ctx.ui.appearanceFocus = key;
 	ctx.editable.setAttr(key, value);
 	if (!ctx.ui?.appearanceOpen) return;
 	const ownerDocument = el.ownerDocument;
@@ -2701,6 +2892,9 @@ function renderLogicalSection(node: Container, el: HTMLElement, ctx: RenderCtx, 
 	region.addClass("mica-logical-section");
 }
 
+// A group can appear simultaneously in the note, a split and its history inspector.
+let tabGroupSerial = 0;
+
 function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: number[]): void {
 	const wrap = el.createDiv({ cls: "mica-tabs" });
 	markInspectable(wrap, ctx, `tabs:${path.join(".")}`);
@@ -2725,7 +2919,10 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		return;
 	}
 	const navOuter = wrap.createDiv({ cls: "mica-tab-nav-outer" });
-	const nav = navOuter.createDiv({ cls: "mica-tab-nav", attr: { role: "tablist" } });
+	// A native nav is a valid tablist and owns scrolling even in Reading themes
+	// that force overflow: visible on every Markdown div.
+	const nav = navOuter.createEl("nav", { cls: "mica-tab-nav", attr: { role: "tablist", "aria-label": "Tabs" } });
+	const groupId = "mica-tabs-" + ++tabGroupSerial;
 	nav.setAttribute("data-mica-container", "tab");
 	nav.setAttribute("data-path", path.join("."));
 	nav.setAttribute("data-len", String(node.children.length));
@@ -2748,16 +2945,23 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 
 	const btns: HTMLButtonElement[] = [];
 	const panelEls: HTMLElement[] = [];
+	const labels: string[] = [];
+	const setSelected = (k: number, selected: boolean): void => {
+		btns[k].toggleClass("is-active", selected);
+		btns[k].setAttribute("aria-selected", String(selected));
+		btns[k].tabIndex = selected ? 0 : -1;
+		panelEls[k].toggleClass("is-active", selected);
+	};
 	const activate = (k: number, focus = false): void => {
-		btns.forEach((b, m) => {
-			b.toggleClass("is-active", m === k);
-			b.setAttribute("aria-selected", String(m === k));
-			b.tabIndex = m === k ? 0 : -1;
-		});
-		panelEls.forEach((p, m) => p.toggleClass("is-active", m === k));
+		if (active !== k) {
+			setSelected(active, false);
+			setSelected(k, true);
+		}
+		active = k;
 		ctx.ui?.active.set(pk, k);
 		if (!ctx.buildingCombineIndex) ctx.rebuildCombineIndex?.();
-		if (focus) btns[k]?.focus();
+		if (focus) btns[k]?.focus({ preventScroll: true });
+		revealTabButton(nav, btns[k]);
 	};
 
 	tabs.forEach((x, k) => {
@@ -2768,17 +2972,32 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		markInspectable(chip, ctx, `tab:${[...path, x.idx].join(".")}`);
 		chip.addClass("mica-chip-copyable");
 		chip.setAttribute("data-mica-idx", String(x.idx));
+		const id = groupId + "-" + k;
 		const btn = chip.createEl("button", {
-			cls: "mica-tab-btn",
-			attr: { type: "button", role: "tab", "data-mica-tab": [...path, x.idx].join(",") },
+			cls: "clickable-icon mica-tab-btn",
+			attr: {
+				type: "button",
+				role: "tab",
+				id,
+				"aria-controls": id + "-panel",
+				"data-mica-tab": [...path, x.idx].join(","),
+				"data-position": String(k + 1),
+			},
 		});
+		if (ctx.editable)
+			setIcon(
+				btn.createSpan({ cls: "mica-tab-grip", attr: { "aria-hidden": "true", title: "Drag to reorder" } }),
+				"grip-vertical",
+			);
 		if (icon)
 			setMicaIcon(
 				btn.createSpan({ cls: "mica-tab-icon" }),
 				icon,
 				ctx.chip?.plugin.settings.enabledIconPacks ?? [],
 			);
-		btn.createSpan({ text: display || `Tab ${k + 1}` });
+		const title = display || `Tab ${k + 1}`;
+		labels.push(title);
+		btn.createSpan({ cls: "mica-tab-title", text: title, attr: { dir: "auto" } });
 		btn.addEventListener("click", () => activate(k));
 		const tabCopy: CopyControl = {
 			kind: "tab",
@@ -2798,10 +3017,12 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				className: ctx.showTabActionMenuOnHover === false ? "mica-tab-menu-hidden" : "mica-tab-menu-hover",
 			},
 		);
-		if (ctx.showTabActionMenuOnHover === false) {
-			tabMenu?.element
+		// Keep one Tab stop per tablist. The active tab owns its context menu.
+		if (tabMenu) {
+			tabMenu.element
 				.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')
 				?.setAttribute("tabindex", "-1");
+			btn.setAttribute("aria-keyshortcuts", "Shift+F10");
 		}
 		btn.addEventListener("keydown", (event) => {
 			if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
@@ -2841,7 +3062,10 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				ctx.editable?.apply({ op: "moveNode", from: [...path, x.idx], toParent: path, toIndex: target });
 			});
 		}
-		const panel = panels.createDiv({ cls: "mica-tab-panel", attr: { role: "tabpanel" } });
+		const panel = panels.createDiv({
+			cls: "mica-tab-panel",
+			attr: { role: "tabpanel", id: id + "-panel", "aria-labelledby": id },
+		});
 		// The chip already numbers this tab; the panel only takes the outline.
 		markInspectable(panel, ctx, `tab:${[...path, x.idx].join(".")}`, false);
 		const body = panel.createDiv({ cls: "mica-tab-body" });
@@ -2851,6 +3075,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		renderNodes(tab.children, body, ctx, [...path, x.idx], { insert: true });
 		btns.push(btn);
 		panelEls.push(panel);
+		setSelected(k, k === active);
 	});
 
 	if (ctx.editable) {
@@ -2859,22 +3084,26 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		);
 	}
 	const sticky = navOuter.createDiv({ cls: "mica-tab-nav-sticky" });
-	// All-tabs menu (find a tab when the strip overflows).
-	if (tabs.length > 5) {
-		iconButton(sticky, "mica-head-btn", "chevron-down", "All tabs…").addEventListener("click", (e) => {
-			const menu = ownMenu(ctx, new Menu());
-			tabs.forEach((x, k) => {
-				const [display] = splitTitleAttrs((x.c as Container).title);
-				menu.addItem((i) =>
-					i.setTitle(display || `Tab ${k + 1}`).onClick(() => {
-						activate(k, true);
-						btns[k]?.scrollIntoView({ inline: "nearest", block: "nearest" });
-					}),
-				);
-			});
-			menu.showAtMouseEvent(e);
-		});
-	}
+	const ui = ctx.ui;
+	mountTabNavigation(ctx.app, ctx.component, {
+		group: wrap,
+		index:
+			ui && !ctx.inspection
+				? {
+						enabled: ui.sideIndexes?.has(pk) ?? false,
+						remember: (enabled) => {
+							if (enabled) (ui.sideIndexes ??= new Set()).add(pk);
+							else ui.sideIndexes?.delete(pk);
+						},
+					}
+				: undefined,
+		nav,
+		sticky,
+		labels,
+		active: () => active,
+		buttons: btns,
+		choose: (index) => activate(index, true),
+	});
 	const groupCopy: CopyControl = {
 		kind: "tabs",
 		label: "Copy tab group contents",
@@ -2922,13 +3151,14 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	nav.addEventListener("keydown", (ev: KeyboardEvent) => {
 		if (ev.target instanceof HTMLInputElement && ev.target.classList.contains("mica-rename")) return;
 		if (ev.altKey) return; // Alt+arrows = reorder (handled on the chip)
-		const current = btns.findIndex((b) => b.tabIndex === 0);
-		if (current < 0 || !btns.length) return;
+		const current = active;
+		if (!btns.length) return;
 		const last = btns.length - 1;
+		const vertical = nav.dataset.axis === "y";
 		const next =
-			ev.key === "ArrowRight"
+			ev.key === (vertical ? "ArrowDown" : "ArrowRight")
 				? (current + 1) % btns.length
-				: ev.key === "ArrowLeft"
+				: ev.key === (vertical ? "ArrowUp" : "ArrowLeft")
 					? (current + last) % btns.length
 					: ev.key === "Home"
 						? 0
@@ -2937,6 +3167,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 							: -1;
 		if (next < 0) return;
 		ev.preventDefault();
+		ev.stopPropagation();
 		activate(next, true);
 	});
 
@@ -4021,7 +4252,7 @@ function renderFooter(root: HTMLElement, ctx: RenderCtx, chip: ChipInfo): Footer
 
 	if (!p.settings.autoSnapshotEnabled) {
 		const save = cluster.createEl("button", {
-			cls: "mica-save-now",
+			cls: "clickable-icon mica-save-now",
 			attr: {
 				type: "button",
 				"aria-label": "Snapshot the current content now (auto-save is off)",
@@ -4396,14 +4627,17 @@ function mountLongBlockStatus(
 function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, revert: HTMLButtonElement): void {
 	const p = chip.plugin;
 	const btn = bar.createEl("button", {
-		cls: "mica-chip",
+		cls: "clickable-icon mica-chip",
 		attr: { type: "button", "aria-label": "Version history", "data-mica-dock-action": "history" },
 	});
 	setIcon(btn.createSpan({ cls: "mica-chip-icon" }), "history");
+	btn.createSpan({ cls: "mica-chip-label", text: "History" });
 	const count = btn.createSpan({ cls: "mica-chip-count", text: "…" });
 	btn.createSpan({ cls: "mica-chip-dot" });
+	const status = btn.createSpan({ cls: "mica-chip-state" });
 	btn.addEventListener("click", () => new VersionsModal(p, chip.file, chip.blockId, chip.workingCopy).open());
 	let exactDirty = false;
+	let unavailable = "Checking version history…";
 	btn.addEventListener("contextmenu", (e) => {
 		e.preventDefault();
 		const menu = ownMenu(ctx, new Menu());
@@ -4412,24 +4646,16 @@ function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, rev
 			i
 				.setTitle(on ? "Switch to manual saving" : "Switch to auto-save")
 				.setIcon(on ? "pause" : "play")
-				.onClick(async () => {
-					p.settings.autoSnapshotEnabled = !on;
-					p.engine.resetDebouncers();
-					await p.saveSettings();
-				}),
+				.onClick(() => p.settingTab.setAutoSnapshotEnabled(!on)),
 		);
 		if (on) {
-			for (const secs of [2, 5, 10, 30]) {
+			for (const secs of p.settingTab.snapshotDelaySeconds) {
 				menu.addItem((i) =>
 					i
 						.setTitle(
 							`Auto-save after ${secs}s idle${p.settings.snapshotDebounceMs === secs * 1000 ? "  ✓" : ""}`,
 						)
-						.onClick(async () => {
-							p.settings.snapshotDebounceMs = secs * 1000;
-							p.engine.resetDebouncers();
-							await p.saveSettings();
-						}),
+						.onClick(() => p.settingTab.setSnapshotDelay(secs)),
 				);
 			}
 		}
@@ -4452,7 +4678,7 @@ function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, rev
 		}
 		menu.addItem((i) =>
 			i
-				.setTitle(exactDirty ? "Revert all block changes to HEAD" : "Block already matches HEAD")
+				.setTitle(exactDirty ? "Revert all block changes to HEAD" : unavailable)
 				.setIcon("rotate-ccw")
 				.setDisabled(!exactDirty)
 				.onClick(() => void revertBlockToHead(p, chip.file, chip.blockId, versionMutationBridge(chip))),
@@ -4482,9 +4708,24 @@ function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, rev
 				exactDirty = !missingObject && head !== current;
 				dirty = missingObject || exactDirty;
 			} else {
-				exactDirty = current.length > 0;
-				dirty = exactDirty;
+				// An unversioned block can need its first snapshot but has no restore target.
+				exactDirty = false;
+				dirty = current.length > 0;
 			}
+			unavailable = !currentHead
+				? "No snapshot to restore"
+				: missingObject
+					? "Snapshot unavailable"
+					: "Block already matches HEAD";
+			status.setText(
+				!currentHead
+					? "No snapshot yet"
+					: missingObject
+						? "Snapshot unavailable"
+						: dirty
+							? "Changed"
+							: "Up to date",
+			);
 			const floating = btn.closest<HTMLElement>(".mica")?.dataset.micaLongPlacement === "middle";
 			revert.hidden = floating || !exactDirty;
 			revert.dataset.micaDockAvailable = String(exactDirty);
@@ -4501,6 +4742,8 @@ function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, rev
 			revert.hidden = true;
 			revert.dataset.micaDockAvailable = "false";
 			count.setText("?");
+			unavailable = "History unavailable";
+			status.setText(unavailable);
 			btn.setAttr("aria-label", "Version history unavailable — a history object may be missing or corrupt.");
 			btn.addClass("is-dirty");
 		}

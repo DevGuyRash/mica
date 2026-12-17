@@ -1,6 +1,6 @@
 import { browser, expect } from "@wdio/globals";
 import { Key } from "webdriverio";
-import { clickLatestMenuItem, seedAndOpenNote } from "../helpers";
+import { clickLatestMenuItem, closeMicaVersionHistory, seedAndOpenNote } from "../helpers";
 
 /** Scope every chip query to its own block. Each test seeds a fresh note, and
  * background leaves stay mounted, so an unscoped `.mica-lp .mica-chip` can match
@@ -135,14 +135,17 @@ async function waitForTimeline(
 	timeout = 10_000,
 ): Promise<TimelineView> {
 	let last: TimelineView | null = null;
-	await browser.waitUntil(
-		async () => {
-			last = await timeline();
-			return predicate(last);
-		},
-		{ timeout, timeoutMsg: () => `${message}\nlast observed timeline: ${JSON.stringify(last, null, 2)}` },
-	);
-	return last!;
+	try {
+		return await browser.waitUntil(
+			async () => {
+				last = await timeline();
+				return predicate(last) ? last : false;
+			},
+			{ timeout, timeoutMsg: message },
+		);
+	} catch (cause) {
+		throw new Error(`${message}\nlast observed timeline: ${JSON.stringify(last, null, 2)}`, { cause });
+	}
 }
 
 /** Activate a checkpoint's checkbox by stable id, optionally with modifiers. */
@@ -177,7 +180,7 @@ async function openRowMenu(versionId: string): Promise<void> {
 	}, versionId);
 }
 
-const ledger = (note: string, id: string): Promise<{ versionId: string; label: string | null }[]> =>
+const ledger = async (note: string, id: string): Promise<{ versionId: string; label: string | null }[]> =>
 	browser.executeObsidian(
 		async (_, path, blockId) =>
 			(await window.mica.versionsList(path, blockId)).map((version) => ({
@@ -219,13 +222,7 @@ describe("version timeline", function () {
 	});
 
 	afterEach(async function () {
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8000,
-			timeoutMsg: "version history did not close",
-		});
+		await closeMicaVersionHistory({ allowAbsent: true });
 	});
 
 	it("shows every checkpoint newest-first with selection available and no mode to enter", async function () {
@@ -292,13 +289,7 @@ describe("version timeline", function () {
 			if (!(file instanceof obsidian.TFile)) throw new Error(`not a file: ${path}`);
 			await app.vault.modify(file, (await app.vault.read(file)).replace("fifth", "unsaved edit"));
 		}, note);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8000,
-			timeoutMsg: "version history did not close before reopening",
-		});
+		await closeMicaVersionHistory();
 		await openHistory(id);
 		const view = await waitForTimeline(
 			(current) => current.working.present,
@@ -472,13 +463,7 @@ describe("version timeline", function () {
 				id,
 			)) as string,
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-versions-modal .modal-close-button") as HTMLButtonElement | null)?.click();
-		});
-		await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-versions-modal")), {
-			timeout: 8000,
-			timeoutMsg: "version history did not close before reopening",
-		});
+		await closeMicaVersionHistory();
 		await openHistory(id);
 		const view = await waitForTimeline(
 			(current) => current.rows.length === 5,
@@ -577,16 +562,23 @@ describe("version timeline", function () {
 				.find((button) => button.textContent?.trim() === "Save label")
 				?.click();
 		});
-		await browser.waitUntil(
-			async () => (await ledger(note, id)).some((version) => version.label === "checkpoint alpha"),
-			{ timeout: 10_000, timeoutMsg: "the label was never persisted" },
-		);
-		// A reload rebuilds every row; the selection is keyed by identity, so it
-		// must survive one.
-		const view = await waitForTimeline(
-			(current) => current.rows.length === 5,
-			"the timeline did not settle after labelling",
-		);
+		// The ledger commits before history reloads and the top form closes.
+		// Wait for that user-visible completion before the outer modal's Escape.
+		await browser.$(".mica-version-label-modal").waitForExist({
+			reverse: true,
+			timeoutMsg: "the saved label form did not close",
+		});
+		expect(await ledger(note, id)).toContainEqual({ versionId: ids[2], label: "checkpoint alpha" });
+		const renderedLabel = await browser.executeObsidian((_, target) => {
+			const row = document.querySelector(
+				`.mica-versions-modal .mica-vrow[data-mica-version="${CSS.escape(target)}"]`,
+			);
+			return row?.querySelector(".mica-vrow-label")?.textContent;
+		}, ids[2]);
+		expect(renderedLabel).toBe("checkpoint alpha");
+		// The reload rebuilt the rows; selection must survive by stable identity.
+		const view = await timeline();
+		expect(view.rows).toHaveLength(5);
 		expect(view.rows.filter((row) => row.checked).map((row) => row.versionId)).toEqual([ids[2]]);
 	});
 });

@@ -94,8 +94,8 @@ assert.equal(releaseConfig.repository, "DevGuyRash/mica");
 assert.equal(releaseConfig.assetDirectory, ".");
 assert.equal(
 	pkg.scripts["release:qualify"],
-	"pnpm run release:validate && pnpm run e2e && pnpm run e2e:minimum && pnpm run e2e:mobile",
-	"full native qualification must remain available separately from hosted validation",
+	"pnpm run release:validate && pnpm run e2e:latest && pnpm run e2e:mobile",
+	"qualification runs both current profiles and does not require older compatibility probes",
 );
 assert.equal(
 	releaseConfig.qualificationEvidenceRequired,
@@ -140,8 +140,10 @@ assert.ok(
 	pkg.scripts.check.split(" && ").includes("pnpm run test:e2e-config"),
 	"aggregate checks must exercise real capabilities against pinned compatibility evidence",
 );
-assert.match(wdio, /selected === "desktop-latest"/);
-assert.equal(pkg.scripts["release:advisory"], "pnpm run e2e:latest");
+assert.equal(pkg.scripts["e2e:latest"], "MICA_E2E_PROFILE=desktop-latest node scripts/e2e.mjs");
+assert.equal(pkg.scripts["e2e:mobile"], "MICA_E2E_PROFILE=mobile node scripts/e2e.mjs");
+assert.equal(pkg.scripts["e2e:mobile:replay"], "MICA_E2E_PROFILE=mobile-replay node scripts/e2e.mjs");
+assert.equal(pkg.scripts["release:advisory"], "pnpm run e2e:minimum");
 assert.match(release, /Advisory product compatibility[\s\S]*?continue-on-error: true/);
 assert.match(license, /^MIT License$/m, "LICENSE must contain the MIT license text");
 assert.match(license, /Permission is hereby granted, free of charge/, "LICENSE must contain the MIT permission grant");

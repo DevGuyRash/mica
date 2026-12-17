@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { preserveActionSlots, type ActionRow } from "../src/ui/actionLayout";
 import { normalizeToolbarLayout, packToolbarEntries } from "../src/ui/toolbarLayout";
 
 const available = new Set(["a", "b", "code"]);
@@ -48,5 +49,37 @@ assert.deepEqual(packToolbarEntries(entries, 29, 30, 5), {
 	overflow: [true, false, true],
 	showMore: true,
 });
+
+const row = (id: string, key: ActionRow<string>["key"] = id): ActionRow<string> => ({ id, key });
+const bold = row("bold");
+const italic = row("italic");
+const custom = row("custom:x");
+const customTwo = row("custom:y");
+const oldSeparator = row("|", Symbol());
+const addedSeparator = row("|", Symbol());
+assert.deepEqual(
+	preserveActionSlots([bold, custom, italic], [bold, italic, addedSeparator], new Set([custom.key])),
+	[bold, custom, italic, addedSeparator],
+	"append after a rejected delete must not move the unseen existing tool",
+);
+assert.deepEqual(
+	preserveActionSlots([bold, italic, custom], [bold, italic, addedSeparator], new Set([custom.key])),
+	[bold, italic, custom, addedSeparator],
+	"a restored trailing tool stays before an independently appended separator",
+);
+assert.deepEqual(
+	preserveActionSlots(
+		[bold, custom, oldSeparator, customTwo, italic],
+		[bold, oldSeparator, addedSeparator],
+		new Set([custom.key, customTwo.key]),
+	),
+	[bold, custom, oldSeparator, customTwo, addedSeparator],
+	"anchor to surviving occurrence identities, not repeated separator labels",
+);
+assert.deepEqual(
+	preserveActionSlots([bold, custom, italic], [addedSeparator], new Set([custom.key])),
+	[custom, addedSeparator],
+	"a stale replacement cannot remove an unseen previously placed tool",
+);
 
 console.log("toolbar layout tests passed");

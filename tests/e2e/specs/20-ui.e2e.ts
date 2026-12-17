@@ -1,5 +1,45 @@
-import { browser, expect, $, $$ } from "@wdio/globals";
-import { clickLatestMenuItem, seedAndOpenNote } from "../helpers";
+import { browser, expect, $ } from "@wdio/globals";
+import type { MicaSettings } from "../../../src/settings";
+import { clickLatestMenuItem, seedAndOpenNote, withMicaSettingsWindow } from "../helpers";
+
+type CanarySettings = Pick<MicaSettings, "copyIncludeLineNumbers" | "hiddenSectionActions">;
+type CanaryApp = {
+	plugins: {
+		getPlugin(id: string): {
+			settings: CanarySettings;
+			loadData(): Promise<CanarySettings | null>;
+			saveSettings(): Promise<void>;
+			refreshViews(): void;
+		};
+	};
+};
+
+async function replaceFixtureSetting<K extends keyof CanarySettings>(
+	key: K,
+	value: CanarySettings[K],
+): Promise<CanarySettings[K]> {
+	return browser.executeObsidian(
+		async ({ app }, name, next) => {
+			const plugin = (app as unknown as CanaryApp).plugins.getPlugin("mica");
+			const previous = plugin.settings[name];
+			plugin.settings[name] = next;
+			plugin.refreshViews();
+			await plugin.saveSettings();
+			return previous;
+		},
+		key,
+		value,
+	);
+}
+
+async function savedCanarySettings(): Promise<CanarySettings | null> {
+	return browser.executeObsidian(({ app }) => (app as unknown as CanaryApp).plugins.getPlugin("mica").loadData());
+}
+
+const settingRow = (name: string) =>
+	$(
+		`//*[contains(concat(' ',normalize-space(@class),' '),' setting-item ')][.//*[contains(concat(' ',normalize-space(@class),' '),' setting-item-name ') and normalize-space(.)=${JSON.stringify(name)}]]`,
+	);
 
 // Friendly, closer-free `tab:` syntax — the primary way users write blocks.
 const NOTE = [
@@ -169,16 +209,18 @@ describe("rendering canaries (plugin-owned hooks only)", function () {
 			"```",
 		].join("\n");
 		await seedAndOpen("Unnamed blocks.md", source, "live");
-		await browser.waitUntil(async () => (await $$(".mica-lp .mica-head-name")).length === 3, {
+		const labels = async (): Promise<string[]> =>
+			browser.executeObsidian(({ app, obsidian }) => {
+				const root = app.workspace.getActiveViewOfType(obsidian.MarkdownView)?.containerEl;
+				return Array.from(
+					root?.querySelectorAll<HTMLElement>(".mica-lp .mica-head-name") ?? [],
+					(element) => element.textContent ?? "",
+				);
+			});
+		await browser.waitUntil(async () => (await labels()).length === 3, {
 			timeout: 5_000,
 			timeoutMsg: "the unnamed-label fixtures did not render",
 		});
-		const labels = async (): Promise<string[]> =>
-			browser.execute(() =>
-				Array.from(document.querySelectorAll<HTMLElement>(".mica-lp .mica-head-name")).map(
-					(element) => element.textContent ?? "",
-				),
-			);
 		expect(await labels()).toEqual(["Unnamed blocks", "Explicit", "Unnamed blocks · 2"]);
 
 		await browser.executeObsidian(async ({ app, obsidian }) => {
@@ -988,12 +1030,9 @@ describe("rendering canaries (plugin-owned hooks only)", function () {
 					);
 				},
 			);
+			keyboardCopy?.setAttribute("data-test-copy-control", "");
 			keyboardCopy?.focus();
-			// The toolbar intentionally fades in; wait past that visual transition
-			// before asserting the keyboard-revealed state.
-			await new Promise((resolve) => window.setTimeout(resolve, 250));
 			const keyboardTools = keyboardCopy?.closest<HTMLElement>(".mica-region-tools");
-			const keyboardStyle = keyboardTools ? getComputedStyle(keyboardTools) : null;
 			return {
 				kinds,
 				outputs,
@@ -1005,8 +1044,6 @@ describe("rendering canaries (plugin-owned hooks only)", function () {
 					found: Boolean(keyboardCopy),
 					active: Boolean(keyboardCopy && document.activeElement === keyboardCopy),
 					focusWithin: Boolean(keyboardTools?.matches(":focus-within")),
-					opacity: Number.parseFloat(keyboardStyle?.opacity ?? "0"),
-					pointerEvents: keyboardStyle?.pointerEvents ?? "",
 				},
 			};
 		});
@@ -1040,8 +1077,19 @@ describe("rendering canaries (plugin-owned hooks only)", function () {
 		expect(result.keyboardState.found).toBe(true);
 		expect(result.keyboardState.active).toBe(true);
 		expect(result.keyboardState.focusWithin).toBe(true);
-		expect(result.keyboardState.opacity).toBeGreaterThanOrEqual(0.99);
-		expect(result.keyboardState.pointerEvents).toBe("auto");
+		// Focus moves before the host theme has necessarily finished revealing the strip.
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(({ app, obsidian }) => {
+					const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+					const control = view?.containerEl.querySelector<HTMLElement>("[data-test-copy-control]:focus");
+					const tools = control?.closest<HTMLElement>(".mica-region-tools");
+					if (!tools) return false;
+					const style = getComputedStyle(tools);
+					return Number.parseFloat(style.opacity) >= 0.99 && style.pointerEvents === "auto";
+				}),
+			{ timeout: 8000, timeoutMsg: "the focused copy control did not remain focused and become usable" },
+		);
 	});
 
 	it("shows all clipboard projection settings and copy controls in Reading view", async function () {
@@ -1073,130 +1121,58 @@ describe("rendering canaries (plugin-owned hooks only)", function () {
 		expect(reading.mode).toBe("read");
 		for (const kind of ["block", "grid", "cell", "text"]) expect(reading.kinds).toContain(kind);
 
-		const previousLineNumbers = await browser.executeObsidian(({ app }) => {
-			const plugin = (
-				app as unknown as {
-					plugins: { getPlugin(id: string): { settings: { copyIncludeLineNumbers: boolean } } | null };
-				}
-			).plugins.getPlugin("mica");
-			const setting = (app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting;
-			setting.open();
-			setting.openTabById("mica");
-			return plugin?.settings.copyIncludeLineNumbers ?? false;
-		});
-		await browser.waitUntil(
-			() =>
-				browser.executeObsidian(() => {
-					const names = Array.from(document.querySelectorAll<HTMLElement>(".setting-item-name")).map(
-						(el) => el.textContent?.trim() ?? "",
-					);
-					return (
-						names.includes("Include Mica layout syntax") &&
-						names.includes("Wrap copies in an outer Mica block") &&
-						names.includes("Include line numbers")
-					);
-				}),
-			{ timeout: 8000, timeoutMsg: "the clipboard settings did not render" },
-		);
-		if (!previousLineNumbers)
-			await browser.executeObsidian(() => {
-				const row = Array.from(document.querySelectorAll<HTMLElement>(".setting-item")).find(
-					(item) => item.querySelector(".setting-item-name")?.textContent?.trim() === "Include line numbers",
-				);
-				(row?.querySelector("input[type=checkbox]") as HTMLInputElement | null)?.click();
+		const previousLineNumbers = await replaceFixtureSetting("copyIncludeLineNumbers", false);
+		try {
+			await withMicaSettingsWindow(".setting-item-name", async () => {
+				for (const name of [
+					"Include Mica layout syntax",
+					"Wrap copies in an outer Mica block",
+					"Include line numbers",
+				])
+					await settingRow(name).waitForDisplayed();
+				expect(await settingRow("Lines to number").isExisting()).toBe(false);
+				await settingRow("Include line numbers").$(".checkbox-container").click();
+				await settingRow("Lines to number").waitForDisplayed({
+					timeoutMsg: "the line-number scope setting did not reveal live",
+				});
 			});
-		await browser.waitUntil(
-			() =>
-				browser.executeObsidian(() =>
-					Array.from(document.querySelectorAll<HTMLElement>(".setting-item-name")).some(
-						(element) => element.textContent?.trim() === "Lines to number",
-					),
-				),
-			{ timeout: 8000, timeoutMsg: "the line-number scope setting did not reveal live" },
-		);
-		if (!previousLineNumbers)
-			await browser.executeObsidian(() => {
-				const row = Array.from(document.querySelectorAll<HTMLElement>(".setting-item")).find(
-					(item) => item.querySelector(".setting-item-name")?.textContent?.trim() === "Include line numbers",
-				);
-				(row?.querySelector("input[type=checkbox]") as HTMLInputElement | null)?.click();
+			await browser.waitUntil(async () => (await savedCanarySettings())?.copyIncludeLineNumbers === true, {
+				timeoutMsg: "the line-number setting did not persist",
 			});
-		await browser.executeObsidian(({ app }) => {
-			(app as unknown as { setting: { close(): void } }).setting.close();
-		});
+			await withMicaSettingsWindow(".setting-item-name", async () => {
+				await settingRow("Lines to number").waitForDisplayed();
+				await settingRow("Include line numbers").$(".checkbox-container").click();
+				await settingRow("Lines to number").waitForExist({ reverse: true });
+			});
+			await browser.waitUntil(async () => (await savedCanarySettings())?.copyIncludeLineNumbers === false, {
+				timeoutMsg: "disabling line numbers did not persist",
+			});
+		} finally {
+			await replaceFixtureSetting("copyIncludeLineNumbers", previousLineNumbers);
+		}
 	});
 
 	it("customizes section actions through the settings composer", async function () {
-		const previous = await browser.executeObsidian(async ({ app }) => {
-			type Plugin = {
-				settings: { hiddenSectionActions: string[] };
-				refreshViews(): void;
-				saveSettings(): Promise<void>;
-			};
-			const plugin = (app as unknown as { plugins: { getPlugin(id: string): Plugin } }).plugins.getPlugin("mica");
-			const old = [...plugin.settings.hiddenSectionActions];
-			plugin.settings.hiddenSectionActions = [];
-			plugin.refreshViews();
-			await plugin.saveSettings();
-			const setting = (app as unknown as { setting: { open(): void; openTabById(id: string): void } }).setting;
-			setting.open();
-			setting.openTabById("mica");
-			return old;
-		});
-		await browser.waitUntil(
-			() =>
-				browser.executeObsidian(() => {
-					const setting = Array.from(document.querySelectorAll<HTMLElement>(".setting-item")).find(
-						(item) => item.querySelector(".setting-item-name")?.textContent?.trim() === "Section actions",
-					);
-					return (
-						setting?.querySelectorAll(".mica-section-action-editor .mica-ribbon-pane").length === 2 &&
-						Array.from(setting.querySelectorAll(".mica-ribbon-item")).some(
-							(item) => item.textContent?.trim() === "Delete section",
-						)
-					);
-				}),
-			{ timeout: 8000, timeoutMsg: "the section action composer did not render" },
-		);
-		await browser.executeObsidian(() => {
-			const setting = Array.from(document.querySelectorAll<HTMLElement>(".setting-item")).find(
-				(item) => item.querySelector(".setting-item-name")?.textContent?.trim() === "Section actions",
-			)!;
-			Array.from(setting.querySelectorAll<HTMLButtonElement>(".mica-ribbon-item"))
-				.find((item) => item.textContent?.trim() === "Delete section")
-				?.click();
-			setting.querySelector<HTMLButtonElement>('[aria-label="Hide selected action"]')?.click();
-		});
-		await browser.waitUntil(
-			() =>
-				browser.executeObsidian(({ app }) => {
-					const plugin = (
-						app as unknown as {
-							plugins: { getPlugin(id: string): { settings: { hiddenSectionActions: string[] } } };
-						}
-					).plugins.getPlugin("mica");
-					const hiddenPane = document.querySelector(".mica-section-action-editor .mica-ribbon-pane");
-					return (
-						plugin.settings.hiddenSectionActions.includes("delete") &&
-						Array.from(hiddenPane?.querySelectorAll(".mica-ribbon-item") ?? []).some(
-							(item) => item.textContent?.trim() === "Delete section",
-						)
-					);
-				}),
-			{ timeout: 8000, timeoutMsg: "the composer did not hide and persist the selected action" },
-		);
-		await browser.executeObsidian(async ({ app }, old) => {
-			type Plugin = {
-				settings: { hiddenSectionActions: string[] };
-				refreshViews(): void;
-				saveSettings(): Promise<void>;
-			};
-			const plugin = (app as unknown as { plugins: { getPlugin(id: string): Plugin } }).plugins.getPlugin("mica");
-			plugin.settings.hiddenSectionActions = old;
-			plugin.refreshViews();
-			await plugin.saveSettings();
-			(app as unknown as { setting: { close(): void } }).setting.close();
-		}, previous);
+		const previous = await replaceFixtureSetting("hiddenSectionActions", []);
+		try {
+			await withMicaSettingsWindow(".mica-section-action-editor", async () => {
+				const composer = settingRow("Section actions").$(".mica-section-action-editor");
+				expect((await composer.$$(".mica-ribbon-pane")).length).toBe(2);
+				const shown = composer.$(".mica-ribbon-pane:last-child").$("button=Delete section");
+				const hidden = composer.$(".mica-ribbon-pane:first-child").$("button=Delete section");
+				expect(await hidden.isExisting()).toBe(false);
+				await shown.click();
+				await composer.$('button[aria-label="Hide selected action"]').click();
+				await hidden.waitForDisplayed();
+				await shown.waitForExist({ reverse: true });
+			});
+			await browser.waitUntil(
+				async () => (await savedCanarySettings())?.hiddenSectionActions.includes("delete") ?? false,
+				{ timeoutMsg: "the composer did not persist the hidden action" },
+			);
+		} finally {
+			await replaceFixtureSetting("hiddenSectionActions", previous);
+		}
 	});
 
 	it("deleting the last tab removes the whole group", async function () {

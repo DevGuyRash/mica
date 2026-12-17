@@ -6,6 +6,7 @@ use crate::checkpoints::{effective_visible_parents, inferred_linear_parents, Che
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::ControlFlow;
 
 /// One ledger event.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -980,9 +981,11 @@ fn resolve_hash<'a>(
 /// assert_eq!(a, b, "renames don't change the signature");
 /// ```
 pub fn content_signature_impl(content: &str) -> String {
-    let cst = crate::parser::parse_block_impl(content);
     let mut texts = Vec::new();
-    collect_leaf_text(&cst.children, &mut texts);
+    let _ = visit_content(content, |text| {
+        texts.push(text);
+        ControlFlow::Continue(())
+    });
     texts.sort_unstable();
     // Version 2 frames every leaf with its byte length. The previous
     // space-joined encoding made ["a", "b"] collide with ["a b"]. The
@@ -997,27 +1000,19 @@ pub fn content_signature_impl(content: &str) -> String {
     format!("b3s2:{}", hasher.finalize().to_hex())
 }
 
-/// Depth-first trimmed non-empty leaf texts (code leaves included — code IS
-/// content). Borrows from the CST — no per-leaf copies.
-fn collect_leaf_text<'a>(nodes: &'a [crate::parser::Node], out: &mut Vec<&'a str>) {
-    for n in nodes {
-        match n {
-            crate::parser::Node::Leaf { text, .. } => {
-                let t = text.trim();
-                if !t.is_empty() {
-                    out.push(t);
-                }
-            }
-            crate::parser::Node::Container { children, .. } => collect_leaf_text(children, out),
+/// Both snapshot decisions use trimmed non-empty leaves, including code.
+/// Borrow spans directly from the source rather than building an editor tree.
+fn visit_content<'a>(
+    content: &'a str,
+    mut visit: impl FnMut(&'a str) -> ControlFlow<()>,
+) -> ControlFlow<()> {
+    crate::parser::visit_leaves(content, |leaf| {
+        let text = leaf.trim();
+        if text.is_empty() {
+            ControlFlow::Continue(())
+        } else {
+            visit(text)
         }
-    }
-}
-
-/// Whether any leaf under `nodes` carries non-whitespace text (early-out).
-fn has_leaf_text(nodes: &[crate::parser::Node]) -> bool {
-    nodes.iter().any(|n| match n {
-        crate::parser::Node::Leaf { text, .. } => !text.trim().is_empty(),
-        crate::parser::Node::Container { children, .. } => has_leaf_text(children),
     })
 }
 
@@ -1040,7 +1035,7 @@ fn has_leaf_text(nodes: &[crate::parser::Node]) -> bool {
 /// assert!(mica_core::has_content_impl("tab: A\nhi\n"));
 /// ```
 pub fn has_content_impl(content: &str) -> bool {
-    has_leaf_text(&crate::parser::parse_block_impl(content).children)
+    visit_content(content, |_| ControlFlow::Break(())).is_break()
 }
 
 /// The stored head a snapshot decision compares against.
@@ -2063,6 +2058,32 @@ mod tests {
         assert_eq!(
             content_signature_impl(""),
             "b3s2:5b1b20ab57091d0069745c51f28361a8a52edc8a21037864c0301c742589da98"
+        );
+    }
+
+    #[test]
+    fn signatures_pin_nested_leaf_boundaries_and_depth_limit() {
+        // Compatibility with existing histories: BOM, CRLF, an opaque code
+        // fence inside a friendly tab, an ancestor closer, and no final EOL.
+        let mixed = concat!(
+            "\u{feff}🐉\r\n::::tabs\r\ntab: A\r\n![[rig.png]]\r\n\r\ntab: B\r\n",
+            ":::section\r\n> [!note] Hi\r\n> body\r\n\r\n",
+            "~~~js\r\ntab: inert\r\n~~~\r\n:::\r\n::::\r\ntail"
+        );
+        assert_eq!(
+            content_signature_impl(mixed),
+            "b3s2:ce204c97643c19420d59463bd6358eb61d6739c15855630c7c0c0eab8c4f7410"
+        );
+        let deep = ":::section\n".repeat(140) + "tab: Deep\n🐉\n" + &":::\n".repeat(140);
+        assert_eq!(
+            content_signature_impl(&deep),
+            "b3s2:b336defc6209fc253eb93af4e306660f3cb1a7e55ba02d850596245c335796ef"
+        );
+        assert_eq!(
+            content_signature_impl(
+                "tab: A\n\n\ntab: A\n> [!note] Hi\n> body\n> [!note] Hi\n> body\n"
+            ),
+            "b3s2:6f2e8c46b44bd1ec9b66089ad9d88dd40556f5d3a0328da28522cdea0eeee13a"
         );
     }
 

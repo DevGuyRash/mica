@@ -15,7 +15,7 @@ Users author rich, deeply structured notes (prompt engineering, playbooks, specs
 
 ## 2. Vision
 
-**Mica is a versioned, structured content-block system for Obsidian.** Tabs and grids are _views_ over addressable, versioned **blocks**. Content stays markdown-native and portable; history is real, diffable, and externalized; the corruption class of bug is structurally impossible; and the whole system is drivable by API for humans and AI agents alike.
+**Mica is a versioned, structured content-block system for Obsidian.** Tabs and grids are _views_ over addressable, versioned **blocks**. Content stays markdown-native and portable; history is real, diffable, and externalized; edits must verify their target against the current source before writing. Core operations should be available to scripts without recreating the UI.
 
 Design values, in priority order: **correctness → speed → intuitive UX → deep customizability → portability.**
 
@@ -27,15 +27,15 @@ Mica serves three ways of working, matching Obsidian's own view modes:
 - WHEN a note is in **Live Preview** THEN Mica SHALL render tabs/grids as inline-editable widgets with GUI affordances.
 - WHEN a note is in **Source mode** THEN Mica SHALL show raw, hand-editable markdown and round-trip it losslessly.
 
-Non-coders can live entirely in Reading/Live Preview; power users and agents can drive everything via markdown or API.
+Non-coders can live entirely in Reading/Live Preview; power users and agents can edit Markdown directly or use the documented API.
 
 ## 4. Feature set
 
 ### 4.1 Blocks, tabs, grids
 
-- A `mica` block is a fenced code block carrying a stable UUID.
+- A `mica` block is a fenced code block. An unprepared block can lack an ID. A stable block ID anchors its history once prepared.
 - Layout primitives — tab groups, grids/menus, cells, callouts — nest through 128 structural levels via colon-fence directives, without increasing backtick depth. Deeper input remains byte-exact but is treated as opaque content.
-- Mica auto-computes fence lengths so nesting never corrupts and users never count backticks.
+- When generating a block, Mica sizes its outer fence above the backtick runs in the body.
 - WHEN a user inserts a grid THEN Mica SHALL create an empty two-column grid and SHALL present an explicit first-cell affordance without opening an editor.
 - WHEN a user copies a block, group, tab, grid, cell, section, callout, nested callout, or folded unit THEN Mica SHALL preserve standard Markdown content and SHALL remove Mica layout wrappers by default.
 - WHEN “Include Mica layout syntax” is enabled THEN Mica SHALL preserve the selected unit's exact recognized `tab:` and `:::` wrappers.
@@ -44,28 +44,27 @@ Non-coders can live entirely in Reading/Live Preview; power users and agents can
 
 ### 4.2 Versioning (first-class)
 
-- Semantic content changes snapshot the prior content as an immutable, content-addressed object in a co-located sidecar; structure-only layout changes intentionally do not create versions.
+- Automatic snapshots record the current content after an edit, skipping empty initial content and layout-only changes. An explicit save can record a layout change. Guarded content updates can also preserve the pre-edit bytes. The vault’s central store holds immutable, content-addressed objects shared across notes and an append-only ledger per note.
 - Cycle between versions; revert; edit a previous version as a branch; view lineage. **Planned:** explicit amend-in-place.
 - **Planned:** auto version-bump for template-derived blocks.
 
 ### 4.3 Diffing (Meld-class)
 
 - Char-, word-, and line-level diffs with intra-line emphasis.
-- Compare up to four versions at once against a swappable base.
-- Modes: inline, side-by-side, N-up, swap-base, patch (unified diff).
+- Compare a whole block or selected scopes across versions against a common base. Inline and split layouts show up to four targets beside that base. Stacked unified patches do not have the grid’s column cap.
 
 ### 4.4 Identity & self-healing
 
 - Identity is content-carried (block UUID in the fence; note `mica-id` in frontmatter), so history survives rename/move — even outside Obsidian.
-- Reconciliation heals orphans, duplicates, and merge divergence without ever rewriting immutable history.
+- Reconciliation must retain unmatched history for recovery. The plugin can separate duplicate identities using [history and path tie-breaks](ARCHITECTURE.md), even when original ownership cannot be proven. Unresolved conflicts must be reported rather than silently merged. CLI `repair` refreshes proven path hints; it is not a duplicate-ID resolver.
 
 ### 4.5 Scriptable API
 
-- Core block editing, versioning, migration, preparation, and repair are reachable through `window.mica` and a file bridge (inbox/outbox JSON). The standalone `mica` CLI provides the native shell surface. Physical-mobile and two-device Sync behavior remain release-time manual verification gates.
+- Core block editing, versioning, migration, preparation, and repair are reachable through `window.mica` and a file bridge (inbox/outbox JSON). The standalone `mica` CLI provides the native shell surface.
 
 ### 4.6 Migration
 
-- One command converts existing `tabs` files to Mica and imports their manual archives as real version history, with dry-run and rollback.
+- Preview conversion of recognized legacy `tabs` blocks in one note or across the vault. Migration can import matching archive callouts as versions. A retained journal supports interrupted-operation recovery. Backups remain necessary for rollback. This does not import old note-local history folders.
 
 ### 4.7 Customization
 

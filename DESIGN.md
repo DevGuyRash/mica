@@ -33,7 +33,7 @@ Rules (testable):
 - WHEN Mica serializes a block THEN the outer ` ```mica ` fence length SHALL be strictly greater than every inner code fence it contains.
 - WHEN Mica promotes a multi-paragraph prose edit into one logical section THEN it SHALL size the `section` fence strictly above every closer-like colon run in the payload and SHALL NOT nest another `section` wrapper around an existing one.
 - WHEN a block is parsed and re-serialized with no intervening edit THEN the output SHALL equal the input byte-for-byte (both `tab:` and `:::` forms).
-- The version marker SHALL NOT live in the block body or title; the block `id` plus the sidecar ledger are the source of truth.
+- The version marker SHALL NOT live in the block body or title. The note’s `mica-id` selects a note record in the central store. The block `id` identifies its history in that record’s ledger.
 - WHEN `name=` is absent THEN the UI SHALL derive the note-basename label and unnamed ordinal for presentation only; it SHALL NOT persist or resolve that fallback as block identity.
 
 ### Before / after
@@ -63,26 +63,14 @@ tab: Kernel
 
 ## Tab & grid UX
 
-- Tab bar: keyboard-navigable (arrows, Home/End; Alt+arrows REORDER), ARIA roles,
-  active state legible on any theme (accent underline + fill), optional per-tab
-  Lucide icons, an all-tabs menu when the strip overflows.
+- Groups with multiple tabs have an **All tabs** picker. Search by title or jump by position (`#14`). The picker pages long result lists. A vertical wheel pans an overflowing strip and gives scrolling back to the note at the ends. **Side index** is available for groups of five or more tabs in wide panes. This view choice does not change the note.
+- Use Left/Right to move along the strip or Up/Down in the side index, and Home/End in either layout. Alt+Left/Right reorders a focused tab in editable groups. Active state, focus, and icons are distinct from the editable title.
 - Grids: responsive columns from `{cols}`; visible cell borders; hover tools
   (copy / grip / delete); a newly inserted grid starts empty with one ghost "+"
   tile in its first slot; choosing a content type creates the first cell; the
   cols chip edits count.
-- Direct manipulation: pointer drag for tabs, cells, sections, and whole groups
-  with live insertion indicators, spring-loaded tabs, auto-scroll, Esc cancel.
-  A stationary central dwell over a compatible Markdown section transforms the
-  insertion line into a themeable full-target border/tint/glow with a large `+`;
-  drop combines target-first. Section menus expose previous/next compatible
-  actions as the keyboard/touch path. Insert-between zones put
-  prose/callouts/code/groups anywhere. Deletes and structural transforms offer
-  conflict-guarded Undo, never confirms.
-- Every block has a hover header: name, navigator tree (jump anywhere), ⋮ menu,
-  copy, collapse. A pencil/book glyph says whether THIS view can edit. Copy also
-  appears in the existing hover/touch tools for groups, tabs, cells, sections,
-  callouts, nested callouts, nested code, combined sections, and folded units in
-  Reading and Live Preview.
+- Direct manipulation: drag tabs, cells, sections, and groups with insertion indicators, spring-loaded tabs, auto-scroll, and Esc to cancel. Dwell over the center of a compatible section to see the **+** target. Dropping combines prose, callouts, or fenced code in document order at the target. The section menu also offers previous/next combine actions. **Uncombine section** removes the wrapper in place. **Undo** reverses the original edit if its result is still current.
+- Block headers have hover, always-visible, and hidden modes. The chevron toggles the block. The name, navigator, appearance, and copy controls are distinct from the version chip. The pencil/book glyph distinguishes editable and read-only views. Copy is also available on groups, tabs, cells, sections, callouts, nested callouts and code, combined sections, and folded units in Reading and Live Preview.
 
 ## Editing UX
 
@@ -101,27 +89,23 @@ tab: Kernel
 - Fenced code quoted inside a callout receives the same copy/drag/delete/expand
   tools when its source range maps one-to-one to Obsidian's native render;
   ambiguous processor output intentionally falls back to the parent editor.
-- Save is explicit (button / Ctrl+Enter). Esc double-taps to discard when dirty.
-  Blur never commits. Drafts survive rebuilds and mode flips.
+- Save with the button or the configured shortcut (default Ctrl/Cmd+Enter). Inline editors ignore outside clicks by default, with opt-in save and cancel modes. In the lightbox, Esc closes search before handling a dirty draft. Block drafts survive widget rebuilds and mode switches.
 
 ## Versioning UX
 
-- A per-block version affordance (chip/dropdown) shows the current label and count; cycling is keyboard-friendly.
-- "Edit previous version" opens the chosen version in place and saving creates a branch. **Planned:** an explicit amend toggle.
+- The **History** chip shows the visible count and working-copy status. Open the timeline for labels, lineage, comparisons, and restore actions. Save mode and idle interval are shared settings, not per-block overrides.
+- **Edit as new version (branch)** creates a child of the selected checkpoint. **Restore as new checkpoint** skips identical bytes and otherwise advances the branch after preserving any changed working copy. **Reset head here** moves to an existing checkpoint. **Planned:** an explicit amend toggle.
 - **Planned:** a live gutter indicator for lines changed since the last snapshot.
 
 ## Diff UX
 
-- A diff surface compares up to four versions against a highlighted **base** the user can swap.
-- Modes: inline (single column, ± with intra-line emphasis), side-by-side (2-up), N-up (≤ 4 columns), patch (copyable unified diff).
-- Granularity toggle: line / word / char. Non-color status cues (icons/underlines) for accessibility.
+- Compare whole blocks or up to eight disjoint scopes against a shared base. **Auto** uses the effective HEAD for a working copy and the effective parent for a stored checkpoint, with an empty baseline at the root. Selecting a base explicitly overrides Auto.
+- **Inline** and **Split** compare up to four targets beside the base, with line, word, or character detail. **Patch** uses unified line diffs and can show all selected targets without the grid’s column cap. Copy follows what is displayed. Omitted targets are identified, not silently copied.
 
 ## Customization surface
 
-- Ten themes in a live-preview gallery; one accent drives everything; CSS custom
-  properties under `.mica` for anything finer (Style Settings compatible).
-- Per-block overrides (accent / density / tab style / radius / name) live as
-  fence-header attrs, edited from the block's ⋮ menu — they travel with the note.
+- **Match Obsidian** is the default. Graphite, Paper, Slate, Ocean, Forest, Sunset, Grape, Rose, Carbon, Cyber, and Solar are optional palettes. Themes and CSS snippets can override the custom properties in [styles.css](styles.css).
+- Click an editable block’s name to change it. The block’s **⋮** menu changes its appearance. Explicit name, accent, density, tab style, and radius are fence-header attributes that travel with the note.
 - Settings: snapshot debounce, diff defaults, version chip, block-header mode
   (hover/always/never), responsive or menu-only rendered actions, density,
   radius, tab style, animations, copy syntax / outer-container modes, editor sizing.

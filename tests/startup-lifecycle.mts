@@ -9,11 +9,18 @@ import type MicaPlugin from "../src/main.ts";
 import type * as Core from "../src/wasm/bridge.ts";
 import type * as Host from "./fixtures/startup-host.mts";
 
-type Runtime = typeof Core & typeof Host & { MicaPlugin: new (app: unknown) => MicaPlugin & Host.Plugin };
+type Runtime = typeof Core &
+	typeof Host & {
+		MicaPlugin: new (app: unknown) => MicaPlugin & Host.Plugin;
+		getBlockUi: typeof import("../src/render/blockUiState.ts").getBlockUi;
+		rememberDefault: typeof import("../src/ui/toolSpec.ts").rememberDefault;
+	};
 const fixturePath = path.resolve("tests/fixtures/startup-host.mts");
 const bundle = await build({
 	stdin: {
 		contents: `export { default as MicaPlugin } from "./src/main.ts";
+			export { getBlockUi } from "./src/render/blockUiState.ts";
+			export { rememberDefault } from "./src/ui/toolSpec.ts";
 			export * from "./src/wasm/bridge.ts";
 			export * from "./tests/fixtures/startup-host.mts";`,
 		resolveDir: path.resolve("."),
@@ -32,7 +39,7 @@ const bundle = await build({
 				buildApi.onResolve({ filter: /^obsidian$/ }, () => ({ path: fixturePath }));
 				buildApi.onResolve(
 					{
-						filter: /\/(?:ui\/(?:quickEdit|mdEditor|toolSpec|toolbarView|actionMenu|responsiveActionStrip|versionsModal)|cm\/(?:micaLivePreview|micaSourceHighlight)|render\/readingRenderer|api\/mica)$/,
+						filter: /\/(?:ui\/(?:quickEdit|mdEditor|toolbarView|actionMenu|responsiveActionStrip|versionsModal)|cm\/(?:micaLivePreview|micaSourceHighlight)|render\/readingRenderer|api\/mica)$/,
 					},
 					() => ({ path: fixturePath }),
 				);
@@ -120,6 +127,9 @@ class MockVault {
 		file.stat.size = Buffer.byteLength(text);
 		file.stat.mtime += 1;
 		return text;
+	}
+	async append(file: Host.TFile, content: string): Promise<void> {
+		await this.process(file, (text) => text + content);
 	}
 	async rename(entry: Entry, next: string): Promise<void> {
 		this.writes.push(`rename:${entry.path}:${next}`);
@@ -317,6 +327,58 @@ await check("cold startup binds unchanged history first revealed at layout readi
 	await unload(cold);
 });
 
+async function requestRepair(test: Fixture): Promise<void> {
+	const repair = test.plugin.commands.find((command) => command.id === "repair");
+	assert.ok(repair?.callback);
+	repair.callback();
+	await flush();
+}
+
+await check("blocks without recorded history are not startup errors, even in large numbers", async () => {
+	const test = fixture(true);
+	test.plugin.loadDataHook = async () => ({ reconcileOnLoad: true });
+	const content = Array.from({ length: 54 }, (_, n) => "```mica id=draft-" + n + "\nNew content\n```").join("\n\n");
+	test.vault.add(new runtime.TFile("Drafts.md"), content);
+	await test.plugin.onload();
+	await flush();
+	assertActive(test);
+	await requestRepair(test);
+	assert.deepEqual(runtime.observations.notices, ["Mica repair: 54 blocks without recorded history."]);
+	assert.deepEqual(test.vault.writes, [], "reporting missing history must not create it");
+	await unload(test);
+});
+
+await check("a quiet startup still reports retained history for a removed block", async () => {
+	const test = fixture(true);
+	test.plugin.loadDataHook = async () => ({ reconcileOnLoad: true });
+	test.vault.add(new runtime.TFile("Drafts.md"), "```mica id=draft\nNew content\n```");
+	const paths = runtime.notePaths("existing-note");
+	test.vault.add(new runtime.TFolder(runtime.storageLayout().notes));
+	test.vault.add(new runtime.TFolder(paths.dir));
+	test.vault.add(
+		new runtime.TFile(paths.manifest),
+		JSON.stringify({ noteId: "existing-note", path: test.note.path }),
+	);
+	const event: Core.LedgerEvent = {
+		type: "add-version",
+		eid: "first",
+		ts: 1,
+		block: "gone",
+		hash: "b3:" + "a".repeat(64),
+	};
+	test.vault.add(new runtime.TFile(paths.ledger), JSON.stringify(event) + "\n");
+	await test.plugin.onload();
+	await flush();
+	assert.deepEqual(runtime.observations.notices, ["Mica history: 1 missing block still has saved history."]);
+	await requestRepair(test);
+	assert.deepEqual(runtime.observations.notices, [
+		"Mica history: 1 missing block still has saved history.",
+		"Mica repair: 1 missing block still has saved history; 1 block without recorded history.",
+	]);
+	assert.deepEqual(test.vault.writes, [], "reports must preserve the orphaned history");
+	await unload(test);
+});
+
 await check("hot enable initializes once and refreshes already-open views", async () => {
 	const hot = fixture(true);
 	await hot.plugin.onload();
@@ -325,6 +387,402 @@ await check("hot enable initializes once and refreshes already-open views", asyn
 	assert.ok(await hot.plugin.engine.historyStore(hot.note as unknown as ObsidianFile));
 	assert.deepEqual(hot.vault.writes, []);
 	await unload(hot);
+});
+
+await check("a legacy null custom button list is normalized before Settings indexing and edits", async () => {
+	const test = fixture(true);
+	const { plugin } = test;
+	plugin.loadDataHook = async () => ({ reconcileOnLoad: false, customTools: null });
+	plugin.onload();
+	await flush();
+	assertActive(test);
+	assert.deepEqual(plugin.readAcceptedSetting("customTools"), []);
+	await plugin.saveSettings((draft) => {
+		draft.customTools.push({ id: "stamp", name: "Stamp", icon: "stamp", surface: "both", template: "{date}" });
+	});
+	assert.equal(lastSettingsWrite(test).customTools[0]?.id, "stamp");
+	await unload(test);
+});
+
+function rejectFirstSettingsWrite(test: Fixture) {
+	const entered = deferred();
+	const released = deferred();
+	test.plugin.saveDataHook = async () => {
+		test.plugin.saveDataHook = async () => undefined;
+		entered.resolve();
+		await released.promise;
+		throw new Error("Rejected settings write");
+	};
+	return { entered: entered.promise, release: released.resolve };
+}
+
+function lastSettingsWrite(test: Fixture): Fixture["plugin"]["settings"] {
+	return test.plugin.saves.at(-1) as Fixture["plugin"]["settings"];
+}
+
+await check("a rejected Paper save stays out of Density's accepted write", async () => {
+	const test = fixture(true);
+	const { plugin } = test;
+	plugin.loadDataHook = async () => ({ reconcileOnLoad: false, unrelatedData: ["keep"] });
+	plugin.onload();
+	await flush();
+	assertActive(test);
+	const initial = structuredClone(plugin.settings);
+	const gate = rejectFirstSettingsWrite(test);
+	plugin.settings.theme = "paper";
+	const failure = assert.rejects(plugin.saveSettings(), /Rejected settings write/);
+	await bounded(gate.entered, "Paper save");
+	plugin.settings.density = "compact";
+	const saved = plugin.saveSettings();
+	gate.release();
+	await bounded(Promise.all([failure, saved]), "independent settings edits");
+	assert.deepEqual(lastSettingsWrite(test), { ...initial, density: "compact" });
+	assert.equal(plugin.settings.theme, initial.theme);
+	assert.equal(plugin.settings.density, "compact");
+	await unload(test);
+});
+
+for (const next of ["mica-data", "later-history"]) {
+	await check(`a slow first storage preflight cannot overtake a subsequent Apply for ${next}`, async () => {
+		const test = fixture(true);
+		const { plugin, vault } = test;
+		plugin.onload();
+		await flush();
+		assertActive(test);
+		const entered = deferred();
+		const release = deferred();
+		vault.readHook = async (file) => {
+			if (file.path !== "mica.json") return;
+			vault.readHook = async () => undefined;
+			entered.resolve();
+			await release.promise;
+		};
+		const before = plugin.saves.length;
+		const first = plugin.changeStorageFolder("earlier-history");
+		await bounded(entered.promise, "first Apply is reading the locator");
+		const second = plugin.changeStorageFolder(next);
+		try {
+			await flush();
+		} finally {
+			release.resolve();
+		}
+		await bounded(Promise.all([first, second]), "both storage preflights");
+		const expected = next === "mica-data" ? null : next;
+		assert.deepEqual(
+			plugin.saves.slice(before).map((value) => (value as typeof plugin.settings).pendingStorageFolder),
+			["earlier-history", expected],
+		);
+		assert.equal(plugin.settings.pendingStorageFolder, expected);
+		assert.deepEqual(vault.writes, [], "Apply must never move history before a restart");
+		await unload(test);
+	});
+}
+
+await check("a repeated folder request performs its own durable write after the first fails", async () => {
+	const test = fixture(true);
+	test.plugin.onload();
+	await flush();
+	const gate = rejectFirstSettingsWrite(test);
+	const failure = assert.rejects(test.plugin.changeStorageFolder("new-history"), /Rejected settings write/);
+	await bounded(gate.entered, "first folder request");
+	const retry = test.plugin.changeStorageFolder("new-history");
+	await flush();
+	gate.release();
+	await bounded(Promise.all([failure, retry]), "folder retry");
+	assert.equal(lastSettingsWrite(test).pendingStorageFolder, "new-history");
+	assert.equal(test.plugin.settings.pendingStorageFolder, "new-history");
+	assert.deepEqual(test.vault.writes, [], "the preference must not move the store before a restart");
+	await unload(test);
+});
+
+for (const race of ["destination appeared", "locator changed", "unchanged"] as const) {
+	await check(`queued storage Apply revalidates immediately before saving: ${race}`, async () => {
+		const test = fixture(true);
+		const { plugin, vault } = test;
+		plugin.onload();
+		await flush();
+		assertActive(test);
+
+		const entered = deferred();
+		const release = deferred();
+		plugin.saveDataHook = async () => {
+			plugin.saveDataHook = async () => undefined;
+			entered.resolve();
+			await release.promise;
+		};
+		const before = plugin.saves.length;
+		plugin.settings.density = "compact";
+		const queued = plugin.saveSettings();
+		await bounded(entered.promise, "the unrelated write reaches host persistence");
+		const change = plugin.changeStorageFolder("new-history");
+		const result =
+			race === "unchanged"
+				? change
+				: assert.rejects(
+						change,
+						race === "destination appeared" ? /destination already exists/ : /location changed/,
+					);
+		try {
+			await flush();
+			assert.equal(
+				plugin.settings.pendingStorageFolder,
+				"new-history",
+				"Apply is queued after its first preflight",
+			);
+			assert.equal(
+				plugin.saves.length,
+				before + 1,
+				"Apply must not reach the host while the preceding write is held",
+			);
+			if (race === "destination appeared") {
+				vault.add(new runtime.TFolder("new-history"));
+				vault.add(new runtime.TFile("new-history/keep.md"), "leave this folder alone");
+			} else if (race === "locator changed") {
+				writeFixtureLocation(test, { folder: "later-root" });
+			}
+		} finally {
+			release.resolve();
+		}
+		await bounded(Promise.all([queued, result]), "queued folder decision");
+		const expected = race === "unchanged" ? "new-history" : null;
+		assert.equal(lastSettingsWrite(test).pendingStorageFolder, expected);
+		assert.equal(plugin.settings.pendingStorageFolder, expected);
+		assert.equal(lastSettingsWrite(test).density, "compact");
+		assert.equal(plugin.saves.length, before + (race === "unchanged" ? 2 : 1));
+		assert.equal(
+			runtime.observations.notices.some((notice) => notice.startsWith("Mica: folder change saved.")),
+			race === "unchanged",
+		);
+		assert.deepEqual(vault.writes, [], "Apply must not move history or overwrite another folder");
+		if (race === "destination appeared") {
+			assert.equal(fileAt(test, "new-history/keep.md").text, "leave this folder alone");
+		}
+		await unload(test);
+	});
+}
+
+await check("a later fold in the same block does not persist a rejected fold", async () => {
+	const test = fixture(true);
+	test.plugin.onload();
+	await flush();
+	const gate = rejectFirstSettingsWrite(test);
+	const ui = runtime.getBlockUi(test.plugin, "deck");
+	ui.folded.add("n:1");
+	ui.persistFolds!();
+	await bounded(gate.entered, "first fold");
+	ui.folded.add("n:2");
+	ui.persistFolds!();
+	gate.release();
+	await flush();
+	assert.deepEqual(lastSettingsWrite(test).foldState, { deck: ["n:2"] });
+	// Session folds remain visible. Their next independent edit must still
+	// describe only that edit, not smuggle the previous failed one to disk.
+	ui.folded.add("n:3");
+	ui.persistFolds!();
+	await flush();
+	assert.deepEqual(lastSettingsWrite(test).foldState, { deck: ["n:2", "n:3"] });
+	await unload(test);
+});
+
+await check("replaying a fold after a failed eviction still respects the persistence cap", async () => {
+	const test = fixture(true);
+	const initial = Object.fromEntries(Array.from({ length: 256 }, (_, n) => ["deck-" + n, ["n:0"]]));
+	test.plugin.loadDataHook = async () => ({ reconcileOnLoad: false, foldState: initial });
+	test.plugin.onload();
+	await flush();
+	const gate = rejectFirstSettingsWrite(test);
+	const ui = runtime.getBlockUi(test.plugin, "new-deck");
+	ui.folded.add("n:1");
+	ui.persistFolds!();
+	await bounded(gate.entered, "first fold with eviction");
+	ui.folded.add("n:2");
+	ui.persistFolds!();
+	gate.release();
+	await flush();
+	const accepted = lastSettingsWrite(test).foldState;
+	assert.equal(Object.keys(accepted).length, 256);
+	assert.equal(accepted["deck-0"], undefined);
+	assert.deepEqual(accepted["new-deck"], ["n:2"]);
+	await unload(test);
+});
+
+await check("toolbar defaults and re-enabled packs replay individual membership exactly once", async () => {
+	const test = fixture(true);
+	const { plugin } = test;
+	plugin.loadDataHook = async () => ({ reconcileOnLoad: false, enabledIconPacks: ["tabler"] });
+	plugin.onload();
+	await flush();
+	let gate = rejectFirstSettingsWrite(test);
+	runtime.rememberDefault("heading", "h2");
+	await bounded(gate.entered, "first toolbar default");
+	runtime.rememberDefault("list", "ordered");
+	gate.release();
+	await flush();
+	assert.deepEqual(lastSettingsWrite(test).toolbarDefaults, { list: "ordered" });
+	gate = rejectFirstSettingsWrite(test);
+	plugin.settings.enabledIconPacks = [];
+	const failure = assert.rejects(plugin.saveSettings(), /Rejected settings write/);
+	await bounded(gate.entered, "first icon-pack write");
+	plugin.settings.enabledIconPacks = ["tabler"];
+	const enabled = plugin.saveSettings();
+	gate.release();
+	await bounded(Promise.all([enabled, failure]), "icon-pack re-enable");
+	assert.deepEqual(lastSettingsWrite(test).enabledIconPacks, ["tabler"]);
+	assert.deepEqual(plugin.settings.enabledIconPacks, ["tabler"]);
+	await unload(test);
+});
+
+await check("toolbar insertion intent does not copy a rejected optimistic separator", async () => {
+	const test = fixture(true);
+	const { plugin } = test;
+	plugin.onload();
+	await flush();
+	const initial = [...plugin.settings.toolbarLayout];
+	const gate = rejectFirstSettingsWrite(test);
+	const add = () =>
+		plugin.saveSettings((draft) => {
+			draft.toolbarLayout.push("|");
+		});
+	const failure = assert.rejects(add(), /Rejected settings write/);
+	await bounded(gate.entered, "first separator");
+	const accepted = add();
+	gate.release();
+	await bounded(Promise.all([failure, accepted]), "second separator");
+	assert.deepEqual(lastSettingsWrite(test).toolbarLayout, [...initial, "|"]);
+	assert.deepEqual(plugin.settings.toolbarLayout, [...initial, "|"]);
+	await unload(test);
+});
+
+await check("a replacement plugin waits for old settings to settle and rejects disposed writers", async () => {
+	const test = fixture(true);
+	const { plugin } = test;
+	plugin.onload();
+	await flush();
+	const gate = rejectFirstSettingsWrite(test);
+	const initial = structuredClone(plugin.settings);
+	plugin.settings.theme = "paper";
+	const failure = assert.rejects(plugin.saveSettings(), /Rejected settings write/);
+	await bounded(gate.entered, "old pending save");
+	plugin.settings.density = "compact";
+	const accepted = plugin.saveSettings();
+	await unload(test);
+	let ranLate = false;
+	await assert.rejects(
+		plugin.saveSettings(() => {
+			ranLate = true;
+		}),
+		/settings are no longer active/,
+	);
+	assert.equal(ranLate, false);
+	const replacement = { ...test, plugin: new runtime.MicaPlugin(plugin.app) };
+	let read = false;
+	replacement.plugin.loadDataHook = async () => {
+		read = true;
+		return structuredClone(lastSettingsWrite(test));
+	};
+	replacement.plugin.onload();
+	try {
+		await flush();
+		assert.equal(read, false, "replacement must not read while old writes are pending");
+		assert.equal(replacement.plugin.engine, undefined);
+	} finally {
+		gate.release();
+	}
+	await bounded(Promise.all([failure, accepted]), "old instance drain");
+	await flush();
+	assert.ok(replacement.plugin.engine);
+	assert.equal(replacement.plugin.settings.theme, initial.theme);
+	assert.equal(replacement.plugin.settings.density, "compact");
+	await unload(replacement);
+});
+
+await check("background snapshots retain only outstanding debounce handles", async () => {
+	const test = fixture(true);
+	const notes = Array.from({ length: 64 }, (_, i) => {
+		const note = new runtime.TFile(`Note ${i}.md`);
+		test.vault.add(note, "Plain note without a versioned block.\n");
+		return note as unknown as ObsidianFile;
+	});
+	await test.plugin.onload();
+	await flush();
+	const engine = test.plugin.engine;
+	test.vault.reads.length = 0;
+	for (const file of notes) {
+		engine.handleModify(file);
+		engine.handleModify(file);
+	}
+	assert.equal(runtime.pendingDebounces.size, notes.length, "bursts coalesce separately by note");
+	for (const fire of [...runtime.pendingDebounces.values()]) fire();
+	await engine.settled();
+	for (const file of notes) assert.ok(test.vault.reads.includes(file.path));
+	assert.deepEqual(test.vault.writes, []);
+	engine.resetDebouncers();
+	assert.equal(
+		runtime.observations.events.filter((event) => event === "cancel-debounce").length,
+		0,
+		"settings changes must not revisit a vault's worth of spent timers",
+	);
+
+	const file = notes[0];
+	test.vault.reads.length = 0;
+	engine.handleModify(file);
+	const [stale] = runtime.pendingDebounces.values();
+	engine.forgetFile(file.path);
+	engine.handleModify(file);
+	stale();
+	await engine.settled();
+	assert.deepEqual(test.vault.reads, [], "a stale timer cannot start work for its replacement");
+	assert.equal(runtime.pendingDebounces.size, 1);
+	await unload(test);
+	assert.equal(runtime.pendingDebounces.size, 0, "unload still cancels the replacement");
+});
+
+await check("a tabbed image deck versions content but not scaffolding, reordering or renaming", async () => {
+	const test = fixture(true);
+	const file = test.note as unknown as ObsidianFile;
+	const tabs = Array.from({ length: 14 }, (_, i) => `tab: Panel ${i}\n`);
+	const deck = tabs.map((tab, i) => tab + `![[Sample-${i}.png]]\n` + (i < 10 ? `\n![[Sample-${i + 14}.png]]\n` : ""));
+	const setBody = (body: string) =>
+		test.vault.process(test.note, () =>
+			runtime.setNoteId("```mica id=deck\n" + body + "```\n", null, "existing-note"),
+		);
+	await setBody(tabs.join(""));
+	await test.plugin.onload();
+	await flush();
+	const engine = test.plugin.engine;
+	assert.equal((await engine.snapshot(file)).versionsCreated, 0);
+	const original = deck.join("");
+	await setBody(original);
+	assert.deepEqual((await engine.snapshot(file)).blockIds, ["deck"]);
+	const reordered = deck.reverse().join("").replace("Panel 13", "🐉");
+	await setBody(reordered);
+	assert.equal((await engine.snapshot(file)).versionsCreated, 0);
+	const changed = reordered.replace("Sample-23.png", "Edited.png");
+	await setBody(changed);
+	assert.equal((await engine.snapshot(file)).versionsCreated, 1);
+	const { versions } = (await engine.freshState(file)).deck;
+	assert.equal(versions.length, 2);
+	assert.equal(versions[1].parentVersionId, versions[0].versionId);
+	assert.deepEqual(
+		versions.map(({ hash }) => fileAt(test, runtime.objectPaths(hash).plain).text),
+		[original, changed],
+	);
+	assert.equal((await engine.snapshotBlock(file, "deck")).versionsCreated, 0, "a forced identical save is a no-op");
+	await setBody(tabs.join(""));
+	assert.equal((await engine.snapshot(file)).versionsCreated, 1, "clearing existing content is a real change");
+	await unload(test);
+});
+
+await check("a manual first snapshot still accepts an empty tab scaffold", async () => {
+	const test = fixture(true);
+	const file = test.note as unknown as ObsidianFile;
+	await test.vault.process(test.note, () =>
+		runtime.setNoteId("```mica id=deck\ntab: A\ntab: B\n```\n", null, "existing-note"),
+	);
+	await test.plugin.onload();
+	await flush();
+	assert.deepEqual((await test.plugin.engine.snapshotBlock(file, "deck")).blockIds, ["deck"]);
+	await unload(test);
 });
 
 for (const authority of ["mica.json", "mica-data/root.json"]) {

@@ -4,5 +4,5 @@
 		"types": ["node", "mocha", "@wdio/globals/types", "wdio-obsidian-service"],
 		"noEmit": true
 	},
-	"include": ["./**/*.ts", "../../wdio.conf.mts"]
+	"include": ["./**/*.ts", "../../wdio.conf.mts", "../../src/wasm/wasm.d.ts"]
 }

@@ -122,6 +122,9 @@ importers:
       wdio-obsidian-service:
         specifier: ^3.1.1
         version: 3.1.1(obsidian@1.13.1(@codemirror/state@6.5.0)(@codemirror/view@6.38.6))(webdriverio@9.29.1)
+      webdriverio:
+        specifier: ^9.29.1
+        version: 9.29.1
 
 packages:
 

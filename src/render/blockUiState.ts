@@ -1,8 +1,8 @@
 import type MicaPlugin from "../main";
+import { MAX_FOLD_STATES } from "../settingsPersistence";
 import type { BlockUi } from "../ui/blockShell";
 
 const MAX_UI_STATES = 128;
-const MAX_FOLD_STATES = 256;
 
 /** Return the shared, bounded UI state for one block and refresh its recency. */
 export function getBlockUi(plugin: MicaPlugin, key: string): BlockUi {

@@ -1,16 +1,10 @@
 # Releasing Mica
 
-This guide separates automated GitHub publication from official Community
-review and native/device qualification. Record actual results for each stage;
-success at one does not establish the others.
+This guide separates automated GitHub publication from official Community review and desktop and touch-emulation qualification. Record actual results for each stage; success at one does not establish the others.
 
 ## Update delivery
 
-Main pushes run the shared [release contract](docs/RELEASE-CONTRACT.md): official
-scanner-rule preflight, source/build/asset validation, exact-byte build
-attestation, and immutable publication for a new manifest version. A push that
-keeps an already-published version validates without replacing its tag or
-assets. Manual dispatch remains available for retries and explicit dry runs.
+Pushes to `review` and `main` run validation and scanner-rule preflight under the shared [release contract](docs/RELEASE-CONTRACT.md). Only `main` can publish. A new version must exceed every stable published version. An existing stable version skips publication only when all three asset hashes match. Changed bytes under the same version, an ambiguous draft, or a prerelease with the same tag require investigation, never replacement. See [releaseNeeded](scripts/release.mjs). Manual dispatch remains available for retries and explicit dry runs.
 
 Viewgram is the canonical release bundle; this repository carries an identical
 hash-checked snapshot pinned to a full Viewgram commit. `pnpm run test:release`
@@ -19,13 +13,8 @@ tests the protocol, and `pnpm run release:parity` checks local/upstream drift.
 build, aggregate checks, Obsidian preflight, protocol tests, stress corpus,
 Rust format/Clippy/CLI build, asset checks and WASM smoke checks.
 
-`pnpm run release:qualify` additionally runs the native default/minimum/mobile
-profiles. `pnpm run release:advisory` runs the moving desktop-latest canary.
-Physical-device, two-device Sync, existing-vault storage cutover and official
-Community review remain separately recorded acceptance evidence. They are not
-implied by a GitHub upload and do not require a manual evidence entry on every
-source push. Do not skip unavailable checks and then claim they passed. Never
-copy owner credentials into hosted jobs to obtain an unavailable app download.
+`pnpm run release:qualify` also runs current-stable desktop and mobile emulation. `pnpm run release:advisory` is an optional earlier-version compatibility probe, not a release gate.
+Existing-vault storage cutover and official Community review remain separately recorded acceptance evidence. They are not implied by a GitHub upload and do not require a manual evidence entry on every source push. Do not skip unavailable checks and then claim they passed. Never copy owner credentials into hosted jobs to obtain an unavailable app download.
 
 Only the initial Community directory submission is needed. The directory
 periodically detects and reviews each matching GitHub Release. Publication
@@ -36,16 +25,14 @@ Check for updates**, then **Update** or **Update all**.
 
 ## Storage format 1 cutover
 
-The 0.3 plugin and CLI use one visible vault-relative store, defaulting to
+Since 0.3.0, the plugin and CLI use one visible vault-relative store, defaulting to
 `mica-data/`. The fixed vault-root `mica.json` is the routing authority shared
 by both hosts, including plain directories without Obsidian or Git.
 `--store-dir` must agree with an existing locator. Treat this as a coordinated
 storage-format change: every participating client must understand the locator,
 marker, note bindings and shared object addresses before it writes. Old
 note-local sidecars are not an automatic import or fallback path. The release
-must not claim existing-vault cutover until an independent backup, writer/Sync
-quiescence, exact object/reference verification, and history/restore checks
-have succeeded. Preserve old state for rollback outside the live vault. The
+must not claim existing-vault cutover until an independent backup, writer quiescence (including Sync if in use), exact object/reference verification, and history/restore checks have succeeded. Preserve old state for rollback outside the live vault. The
 one-off owner transfer is external to product code; do not add a permanent
 migration framework, dual writes, or shared-object garbage collection.
 
@@ -115,16 +102,18 @@ build-command selection and preview controls.
 native DOM creation promoted to an error, the official scanner's CSS rules via
 `pnpm run lint:scanner-css`, then `pnpm run lint:review-css`. The CSS config is
 vendored from [obsidian-workflows v1.2.3](https://github.com/obsidianmd/obsidian-workflows/blob/8167caed39664214d82c86fdfa32e06d8d55f61d/src/lint.ts)
-with its upstream Electron 39 floor for the declared minimum app. Stylelint
+with its upstream Electron 39 floor for the manifest-declared install minimum. Stylelint
 17.6.0 and its unsupported-browser-features plugin 8.1.1 are pinned. Preserve
 upstream warning severity; do not use `--max-warnings=0` to turn disclosures
 into blocking errors.
+
+The [pinned release bundle](.github/release-bundle.json) is shared with Viewgram. The [shared contract’s warning policy](docs/RELEASE-CONTRACT.md) is not a description of Mica’s local command flags. [Mica’s validation scripts](package.json) run the direct ESLint and Stylelint checks without a zero-warning threshold. Preserve findings for review. The [hosted scanner action](.github/workflows/release.yml) is a separate check, not evidence of official Community acceptance.
 
 The dependency-free CSS tripwires report source locations for priority
 overrides, `:has()` and the previously rejected decoration longhands, ignoring
 comments and quoted values. They scan the shipping root stylesheet; they are
 not a full CSS parser or browser compatibility database. The preflight does not
-establish reproducible builds, optional attestations or an official preview
+establish reproducible builds, required release attestations or an official preview
 pass. When recording a Community preview, use the exact current SHA; an old
 preview cannot be reused after a source change.
 
@@ -187,9 +176,9 @@ counts.
 
 ## 2. Validate source and record native acceptance
 
-WHEN publishing from a main push THEN the workflow SHALL run `pnpm run
-release:validate` and the official scanner-rule preflight. For full native
-qualification, use `pnpm run release:qualify` or the detailed commands below:
+The [workflow](.github/workflows/release.yml) uses Node 22.13.0, pnpm 11.3.0, Rust 1.97.1 with Clippy, rustfmt and the `wasm32-unknown-unknown` target, `wasm-pack` 0.15.0, and `cargo-deny` 0.20.2. Check [package.json](package.json) and [rust-toolchain.toml](rust-toolchain.toml) before changing these pins.
+
+WHEN publishing from a main push THEN the workflow SHALL run `pnpm run release:validate` and the official scanner-rule preflight. For native qualification after installing dependencies, use `pnpm run release:qualify` or the equivalent commands below. The repository’s E2E wrapper handles the virtual display.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -197,13 +186,16 @@ pnpm run audit:prod
 cargo deny check advisories
 pnpm run build
 pnpm run check
+pnpm run lint:obsidian
+pnpm run test:release
 pnpm run test:version-stress
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release -p mica-cli --locked
 pnpm run check:release:assets
 pnpm run smoke
-xvfb-run -a pnpm run e2e
+pnpm run e2e:latest
+pnpm run e2e:mobile
 ```
 
 The aggregate `check` includes `pnpm run test:startup-lifecycle`. Build WASM
@@ -212,81 +204,45 @@ real plugin entry point, storage routing, version engine, and WASM against a
 controlled Obsidian host/UI boundary. It covers cold/hot startup, unload and
 reload races, guarded recovery publication, authority changes, essential command
 registration, and refreshing already-open views. It is source-level regression
-evidence; it does not establish native rendering, device, or Sync acceptance.
+evidence; it does not establish native rendering or real-device acceptance.
 
-WHEN the default gate passes THEN you SHALL run the existing local
-`pnpm run e2e:minimum` and `pnpm run e2e:mobile` profiles on the same commit.
-`pnpm run e2e:latest` is the existing advisory moving-latest canary. A hosted
-workflow definition does not establish that any of these checks ran.
+Stop if a required command fails. Run one full desktop suite on the current public stable Obsidian app and installer, then run the full dedicated mobile-emulation suite on the same candidate. Record the actual versions, platform, tests executed and results; neither a configured target nor an already-installed app is test evidence.
 
-### Exact app and installer matrix
+### Tested desktop version and install minimum
 
-The default, minimum and mobile-emulation profiles retain app **1.13.0**, the
-manifest's intentional minimum. The 0.2.2 review migration raised that minimum
-and removed the pre-1.13 settings fallback together; an unavailable old binary
-is not evidence that a newer app can replace this acceptance target.
+The desktop release gate is the current public stable Obsidian app and installer, not a Catalyst build. `pnpm run e2e` defaults to that pair, and `pnpm run e2e:latest` explicitly selects it for qualification. `pnpm run e2e:mobile` uses the same stable pair in mobile emulation, not a physical device. Verify the resolved versions against the [official changelog](https://obsidian.md/changelog/) rather than treating `latest` or a cached download as sufficient evidence.
 
-The minimum is an API requirement, not an arbitrary fixture: commit `523cf6e`
-removed the legacy `display()` renderer and made `PluginSettingTab.update()`
-unconditional alongside `getSettingDefinitions()`. The official
-[declarative settings migration guide](https://docs.obsidian.md/plugins/guides/migrate-declarative-settings)
-requires 1.13.0 for that API. Keep the manifest and minimum profile unchanged
-unless deliberately changing the supported API contract.
+Mica **0.4.0** declares [Obsidian **1.13.4**](https://obsidian.md/changelog/2026-07-30-desktop-v1.13.4/) as its install minimum. Older versions between that floor and the current stable release are best effort and are not the release test target. Published version mappings stay unchanged. The [declarative Settings API](https://docs.obsidian.md/plugins/guides/migrate-declarative-settings) began in 1.13.0; 1.13.4 was the first public stable app in that series. On 2026-12-17 the exact [1.13.0 release record](https://api.github.com/repos/obsidianmd/obsidian-releases/releases/tags/v1.13.0) and [indexed ASAR](https://releases.obsidian.md/release/obsidian-1.13.0.asar.gz) returned HTTP 404 anonymously. That does not establish account eligibility or runtime compatibility.
 
-The oldest **public stable desktop** release in this supported series is
-[1.13.4, published July 30, 2026](https://obsidian.md/changelog/2026-07-30-desktop-v1.13.4/).
-Earlier 1.13.0–1.13.3 entries were Catalyst releases. Testing 1.13.4 is a useful
-public-release compatibility check, but does not prove the still-declared
-1.13.0 lower bound. The launcher index can retain stale beta metadata for a
-version later promoted to public; resolve the official release and record the
-actual app bytes instead of inferring access from a stale cache.
+### Required touch emulation
 
-Their installer pin is **1.6.5**, the oldest compatible installer for that exact
-app in the [launcher-maintainer index at b3d917e](https://github.com/jesse-r-s-hines/wdio-obsidian-service/blob/b3d917e33eef09ac65c9550beee8b6f8a85ba6bc/obsidian-versions.json).
-This is WDIO-maintained compatibility data, not an Obsidian-owned index. The
-recorded range is 1.6.5 through 1.12.7. The former installer 1.5.8 pin belonged
-to the previous app 1.12.7 target and is incompatible with app 1.13.0. A cached
-1.12.7 installer can supply a separately recorded valid pair, but does not
-replace the oldest-installer profile. `pnpm run test:e2e-config` exercises the
-actual WDIO capabilities against a small commit-pinned evidence snapshot; it
-does not launch Obsidian or establish an E2E pass.
+`pnpm run e2e:mobile` runs the dedicated touch suite in a disposable vault on actual current-stable desktop Obsidian with a coarse 390×844 emulated phone viewport. The launch inventory is checked by `pnpm run test:e2e-config`. The full desktop gate stays separate and unchanged.
 
-Obsidian's [1.13.0 changelog](https://obsidian.md/changelog/2026-05-28-desktop-v1.13.0/)
-labels that release Catalyst early access. Native inspection on 2026-10-19
-found no exact local 1.13.0 ASAR and received anonymous HEAD/GET 404 responses
-from the listed app download. No installer HTTP result was established. Keep
-the exact-app native gates pending until the real artifact is available. The
-service supports `appPath` for a verified, legitimately predownloaded exact
-ASAR; never substitute another app's bytes under that version. Community
-directory sign-in and launcher early-access download authorization are separate.
-A current-app run, including an installed 1.14.4 run, is separate QA and cannot
-clear minimum-version qualification. Keep the moving latest profile advisory.
+- [Navigation](tests/e2e/mobile/10-navigation.e2e.ts): rendering in Reading and Live Preview, 40px tab target, a scrollable tab rail without a false drag, a late duplicate behind overflow, traveling Navigator with visible and hidden native chrome, Navigator in dock overflow, bulk and individual disclosure, same-point fold and unfold, and reveal of a folded region without changing its source.
+- [Editing and history](tests/e2e/mobile/20-editing.e2e.ts): true touch drag and dwell on a reachable Combine target, exact durable source after Combine and Uncombine, a real editor save, checkpoint labels and restoring an earlier checkpoint without losing its identity.
+- [Settings](tests/e2e/mobile/30-settings.e2e.ts): trusted touch on native controls, dependent rows across reopen, actual persisted settings, rollback after a deliberately rejected write, and a successful retry.
 
-IF the minimum-app profile demonstrates an actual compatibility failure THEN
-you SHALL fix it or deliberately raise `minAppVersion`. An unavailable download
-is not a compatibility failure and does not justify changing the API floor.
+Use `pnpm run e2e:mobile:replay` for the original full desktop inventory against that same emulated host. This is diagnostic, not a gate or a passing result by definition. Its mouse, keyboard, wheel and detached-window journeys can depend on desktop capabilities. Record failures and distinguish unsupported harness interactions from product defects through a representative touch reproduction. Don't exclude a genuine defect to make qualification pass.
 
-IF the mobile-emulation profile demonstrates an actual mobile incompatibility
-THEN you SHALL fix it or set `isDesktopOnly` to `true`. An unrun profile remains
-unverified; do not claim that it passed.
+IF the mobile-emulation profile demonstrates an actual mobile incompatibility THEN you SHALL fix it or set `isDesktopOnly` to `true`. An unrun profile remains unverified; do not claim that it passed.
 
-WHEN `isDesktopOnly` is `false` THEN you SHALL smoke-test the built artifacts on
-at least one real Android or iOS device, because desktop mobile emulation does
-not exercise Capacitor, WebKit, or native filesystem behavior.
+### Optional physical-device smoke
 
-## 3. Verify concurrent storage behavior
+A physical Android or iOS smoke test is not required for release or activation. Emulation does not exercise the native mobile app, iOS WebKit, or mobile filesystem behavior. Report any physical-device results separately; if not run, do not claim physical-device coverage.
 
-WHEN qualifying versioning for real two-device use THEN you SHALL test one real
-Obsidian Sync scenario using the candidate artifacts. A GitHub publication alone
-does not establish this acceptance.
+For an optional physical smoke, use an actual Android or iOS device in a new local test vault with no Sync and no copy of a personal vault. Stage the exact three candidate files (`main.js`, `manifest.json`, `styles.css`) with their SHA-256 hashes. Use an approved local configuration-folder transfer, not an emulator or a different version. [Obsidian’s configuration-folder guide](https://obsidian.md/help/Files%2Band%2Bfolders/Configuration%2Bfolder) explains hidden-folder access on each platform. Use the native app to open an overflowing sample, navigate, save a touch edit and checkpoint, reopen, and restore the original; check the actual note afterward. Record the candidate identity, file hashes, OS/app versions, and each observed outcome. This is an isolated acceptance test, not an installation or activation in someone's existing vault.
 
-The Sync scenario covers concurrent edits, snapshots on both devices, Sync
-settling, ledger folding, version restore, and `mica doctor` against the settled
-vault.
+### Optional earlier-version probes
 
-IF the devices disagree on the live note, ledger, object integrity, or restored
-content THEN you SHALL stop the release and preserve both vault copies for
-diagnosis.
+`pnpm run e2e:minimum` tests app **1.13.4** with installer **1.5.8**, the oldest compatible installer in the [launcher-maintainer index at b3d917e](https://github.com/jesse-r-s-hines/wdio-obsidian-service/blob/b3d917e33eef09ac65c9550beee8b6f8a85ba6bc/obsidian-versions.json). `pnpm run e2e:pinned` retains app **1.13.4** with the previous **1.6.5** installer pin. Those two profiles are optional; a pass on one app/installer pair is not evidence for another. `pnpm run test:e2e-config` checks profile selection against the pinned launcher evidence without starting Obsidian.
+
+For optional older probes, use the official [1.13.4 app ASAR](https://github.com/obsidianmd/obsidian-releases/releases/download/v1.13.4/obsidian-1.13.4.asar.gz) and the separate official Linux installer for the selected pair ([1.5.8](https://github.com/obsidianmd/obsidian-releases/releases/download/v1.5.8/Obsidian-1.5.8.AppImage) or [1.6.5](https://github.com/obsidianmd/obsidian-releases/releases/download/v1.6.5/Obsidian-1.6.5.AppImage)). Verify the exact app archive using the digest in its [release record](https://api.github.com/repos/obsidianmd/obsidian-releases/releases/tags/v1.13.4) where available. With `appPath`, use only a verified copy of the real nominated app. Keep earlier-version results separate from the current stable gate and do not claim support from a probe or an unrun test.
+
+## 3. Report multi-device coverage accurately
+
+Two-device Obsidian Sync testing is optional. Neither publication nor activation requires a Sync account or a pair of synced devices. Do not claim this behavior was verified unless it was actually tested. The storage cutover requirements still apply.
+
+If any check reveals unexpected divergence in live notes, ledgers, stored objects or restored content, stop affected promotion or activation and preserve the copies for diagnosis.
 
 ## 4. Verify the public repository
 

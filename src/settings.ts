@@ -5,6 +5,7 @@ import {
 	PluginSettingTab,
 	Setting,
 	setIcon,
+	type DropdownComponent,
 	type SettingDefinitionItem,
 	type SliderComponent,
 	type TextComponent,
@@ -12,6 +13,9 @@ import {
 import { ICON_PACKS, requiredAttribution } from "./icons/iconPacks";
 import { forgetIconPack } from "./icons/iconPackRuntime";
 import { builtinTools, DEFAULT_TOOLBAR_LAYOUT, type CustomTool } from "./ui/toolSpec";
+import { actionComposer } from "./ui/actionComposer";
+import { preserveActionSlots, type ActionRow } from "./ui/actionLayout";
+import type { SettingsEdit } from "./settingsPersistence";
 import type MicaPlugin from "./main";
 import { OBSIDIAN_CALLOUT_TYPES } from "./wasm/bridge";
 import { SECTION_ACTION_OPTIONS, type SectionActionPreferenceId } from "./ui/sectionActionPrefs";
@@ -26,10 +30,11 @@ import {
 export type MicaTabStyle = "underline" | "connected" | "pill";
 export type MicaDensity = "comfortable" | "compact";
 
-/** Selectable themes. `default` inherits Obsidian's accent; the rest set a
- * distinctive accent that retints Mica's chrome + borders cohesively. */
+/** Match the host by default. Palette previews and the live block share CSS tokens. */
 export const MICA_THEMES: { id: string; name: string }[] = [
 	{ id: "default", name: "Match Obsidian" },
+	{ id: "graphite", name: "Graphite" },
+	{ id: "paper", name: "Paper" },
 	{ id: "slate", name: "Slate" },
 	{ id: "ocean", name: "Ocean" },
 	{ id: "forest", name: "Forest" },
@@ -205,12 +210,13 @@ export type SettingLifecycle =
 	| "next-open"
 	| "next-startup"
 	| "debouncer-runtime"
+	| "snapshot-mode-runtime"
 	| "storage-relocation";
 
 export const SETTING_LIFECYCLES = {
 	storageFolder: "read-at-use",
 	pendingStorageFolder: "storage-relocation",
-	autoSnapshotEnabled: "debouncer-runtime",
+	autoSnapshotEnabled: "snapshot-mode-runtime",
 	snapshotDebounceMs: "debouncer-runtime",
 	diffRefine: "next-open",
 	diffHideSyntax: "next-open",
@@ -263,14 +269,9 @@ export const SETTING_LIFECYCLES = {
 	enabledIconPacks: "read-at-use",
 } as const satisfies Record<keyof MicaSettings, SettingLifecycle>;
 
-/** Ordinary preferences apply their lifecycle before saving. Storage requests
- * receive an explicit draft; the controller preflights and persists the pending folder. */
-export async function commitSetting(plugin: MicaPlugin, key: keyof MicaSettings, value?: string): Promise<void> {
-	switch (SETTING_LIFECYCLES[key]) {
-		case "storage-relocation":
-			if (value === undefined) throw new Error("Mica: storage relocation requires an explicit destination");
-			await plugin.changeStorageFolder(value);
-			return;
+export function applyPreference(plugin: MicaPlugin, key: keyof MicaSettings): void {
+	const lifecycle = SETTING_LIFECYCLES[key];
+	switch (lifecycle) {
 		case "immediate-runtime":
 			plugin.applyStyleVars();
 			break;
@@ -281,7 +282,9 @@ export async function commitSetting(plugin: MicaPlugin, key: keyof MicaSettings,
 			plugin.applyToolbarConfig();
 			break;
 		case "debouncer-runtime":
+		case "snapshot-mode-runtime":
 			plugin.engine.resetDebouncers();
+			if (lifecycle === "snapshot-mode-runtime") plugin.refreshViews();
 			break;
 		case "next-open":
 			plugin.applyNextOpenSettings();
@@ -290,7 +293,6 @@ export async function commitSetting(plugin: MicaPlugin, key: keyof MicaSettings,
 		case "next-startup":
 			break;
 	}
-	await plugin.saveSettings();
 }
 
 interface MicaSettingDefinition {
@@ -305,26 +307,210 @@ interface MicaSettingGroup {
 	items: MicaSettingDefinition[];
 }
 
-/** Current hosts show slider values inline; retain native value feedback on 1.12.7. */
-function showSliderValue(slider: SliderComponent): void {
-	const updateTitle = (): void => {
-		slider.sliderEl.title = slider.getValuePretty();
-	};
-	updateTitle();
-	slider.sliderEl.addEventListener("input", updateTitle);
+type StringPreferenceKey = {
+	[K in keyof MicaSettings]: MicaSettings[K] extends string ? K : never;
+}[keyof MicaSettings];
+
+interface PreferenceControl<T> {
+	setValue(value: T): unknown;
+	onChange(change: (value: T) => void | Promise<unknown>): unknown;
 }
 
 export class MicaSettingTab extends PluginSettingTab {
+	private storageDraft?: string;
+	private storageInput?: HTMLInputElement;
+	private readonly lifetime: AbortSignal | null;
+	private readonly issuedToolIds = new Set<string>();
+	private readonly projections = new WeakMap<HTMLElement, Map<keyof MicaSettings, () => void>>();
+
 	constructor(private readonly micaPlugin: MicaPlugin) {
 		super(micaPlugin.app, micaPlugin);
+		this.lifetime = micaPlugin.settingsLifetime;
+		for (const tool of micaPlugin.settings.customTools) this.issuedToolIds.add(tool.id);
 	}
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return this.settingGroups();
 	}
 
+	override hide(): void {
+		this.storageDraft = undefined;
+		this.storageInput = undefined;
+		super.hide();
+	}
+
+	private readonly active = (): boolean => Boolean(this.lifetime && !this.lifetime.aborted);
+
+	/** Project the writer's current values into the controls mounted now, not
+	 * the ones that originally requested the rejected write. */
+	restoreControls(keys: readonly (keyof MicaSettings)[]): void {
+		if (!this.active() || !this.containerEl?.isConnected) return;
+		for (const owner of this.containerEl.querySelectorAll<HTMLElement>("[data-mica-settings-projection]")) {
+			const projections = this.projections.get(owner);
+			for (const key of keys) projections?.get(key)?.();
+		}
+	}
+
+	private project(owner: HTMLElement, key: keyof MicaSettings, refresh: () => void): void {
+		const projections = this.projections.get(owner) ?? new Map<keyof MicaSettings, () => void>();
+		projections.set(key, refresh);
+		this.projections.set(owner, projections);
+		owner.dataset.micaSettingsProjection = "";
+	}
+
+	private bindValue<T>(
+		key: keyof MicaSettings,
+		control: PreferenceControl<T>,
+		owner: HTMLElement,
+		current: () => T,
+		change: (value: T) => void | Promise<unknown>,
+		afterRefresh?: () => void,
+	): () => void {
+		let projecting = false;
+		const refresh = () => {
+			projecting = true;
+			try {
+				control.setValue(current());
+				afterRefresh?.();
+			} finally {
+				projecting = false;
+			}
+		};
+		refresh();
+		this.project(owner, key, refresh);
+		control.onChange((value) => {
+			// Some host ColorComponents invoke onChange from setValue.
+			if (!projecting && this.active() && owner.isConnected) return change(value);
+		});
+		return refresh;
+	}
+
+	private bindField<K extends keyof MicaSettings>(
+		key: K,
+		control: PreferenceControl<MicaSettings[K]>,
+		owner: HTMLElement,
+		afterSave?: () => void,
+	): void {
+		this.bindValue(
+			key,
+			control,
+			owner,
+			() => this.micaPlugin.settings[key],
+			async (value) => {
+				if (await this.saveChoice(key, value)) afterSave?.();
+			},
+		);
+	}
+
+	private bindDropdown<K extends StringPreferenceKey>(
+		key: K,
+		control: DropdownComponent,
+		afterSave?: () => void,
+	): void {
+		this.bindValue<string>(
+			key,
+			control,
+			control.selectEl,
+			() => this.micaPlugin.settings[key],
+			async (value) => {
+				// Obsidian exposes string-valued selects. The registered options
+				// define this preference's narrower set of admissible choices.
+				if (!Array.from(control.selectEl.options).some((option) => option.value === value)) return;
+				if (await this.saveChoice(key, value as MicaSettings[K])) afterSave?.();
+			},
+		);
+	}
+
+	private bindSliderField(
+		key: "cardRadiusPx" | "tabGapPx" | "contentMaxHeightPx" | "editorMaxHeightPx",
+		slider: SliderComponent,
+	): void {
+		this.bindSlider(
+			key,
+			slider,
+			() => this.micaPlugin.settings[key],
+			(value) => this.saveChoice(key, value),
+		);
+	}
+
+	private bindSlider(
+		key: keyof MicaSettings,
+		slider: SliderComponent,
+		current: () => number,
+		change: (value: number) => Promise<unknown>,
+	): void {
+		// Current hosts show slider values inline; retain native value feedback on 1.12.7.
+		const updateTitle = () => {
+			slider.sliderEl.title = slider.getValuePretty();
+		};
+		slider.sliderEl.addEventListener("input", updateTitle);
+		this.bindValue(key, slider, slider.sliderEl, current, change, updateTitle);
+	}
+
+	private saveChoice<K extends keyof MicaSettings>(key: K, value: MicaSettings[K]): Promise<boolean> {
+		return this.writeChoice(key, (draft) => {
+			draft[key] = value;
+		});
+	}
+
+	private writeChoice(key: keyof MicaSettings, edit: SettingsEdit): Promise<boolean> {
+		return this.persist(key, () => this.micaPlugin.saveSettings(edit));
+	}
+
+	private async persist(key: keyof MicaSettings, submit: () => Promise<void>): Promise<boolean> {
+		if (!this.active()) return false;
+		try {
+			const written = submit();
+			// Await the submission even if a runtime effect fails.
+			try {
+				applyPreference(this.micaPlugin, key);
+			} finally {
+				await written;
+			}
+			return this.active();
+		} catch (error) {
+			if (!this.active()) return false;
+			const detail = error instanceof Error ? error.message : String(error);
+			const subject =
+				key === "theme"
+					? "theme"
+					: key === "customTools"
+						? "custom button"
+						: key === "toolbarLayout" || key === "dockActionLayout" || key === "hiddenSectionActions"
+							? "action layout"
+							: "setting";
+			new Notice(`Mica: could not save the ${subject}. Try again. ${detail}`);
+			return false;
+		}
+	}
+
 	private refreshSettings(): void {
+		if (!this.active()) return;
+		// A successful change from a block can rebuild the native Settings
+		// window while the user is still typing a folder name.
+		const input = this.storageInput;
+		const selection =
+			input?.isConnected && input.ownerDocument.activeElement === input
+				? { start: input.selectionStart, end: input.selectionEnd, direction: input.selectionDirection }
+				: null;
 		this.update();
+		const next = this.storageInput;
+		if (!selection || !next?.isConnected || next === input || next.ownerDocument !== input?.ownerDocument) return;
+		const doc = next.ownerDocument;
+		if (doc.activeElement !== doc.body && doc.activeElement !== next) return;
+		next.focus({ preventScroll: true });
+		next.setSelectionRange(selection.start, selection.end, selection.direction ?? undefined);
+	}
+
+	/** The History chip and the Settings toggle both change the native index. */
+	async setAutoSnapshotEnabled(enabled: boolean): Promise<void> {
+		if (await this.saveChoice("autoSnapshotEnabled", enabled)) this.refreshSettings();
+	}
+
+	readonly snapshotDelaySeconds = [2, 5, 10, 30] as const;
+
+	async setSnapshotDelay(seconds: number): Promise<void> {
+		if (await this.saveChoice("snapshotDebounceMs", seconds * 1000)) this.restoreControls(["snapshotDebounceMs"]);
 	}
 
 	/** The accent as a hex for the color picker: the user's override if set, else
@@ -346,7 +532,7 @@ export class MicaSettingTab extends PluginSettingTab {
 	 * only matter when a toggle is on are hidden until then. Callbacks retain each setting’s lifecycle effects. */
 	private settingGroups(): MicaSettingGroup[] {
 		const s = this.micaPlugin.settings;
-		const commit = (key: keyof MicaSettings): Promise<void> => commitSetting(this.micaPlugin, key);
+		const commit = <K extends keyof MicaSettings>(key: K, value: MicaSettings[K]) => this.saveChoice(key, value);
 		const groups: MicaSettingGroup[] = [];
 		let items: MicaSettingDefinition[] = [];
 		const group = (heading: string): void => {
@@ -362,16 +548,23 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Storage folder",
 			"Visible folder inside this vault, relative to the vault root. Existing history moves at next startup; stop Mica CLI/watch before restarting.",
 			(setting) => {
-				let draft = this.micaPlugin.settings.pendingStorageFolder ?? this.micaPlugin.settings.storageFolder;
+				// A successful edit elsewhere can rebuild the native index while
+				// this unapplied draft still belongs to the open Settings tab.
+				let draft =
+					this.storageDraft ??
+					this.micaPlugin.settings.pendingStorageFolder ??
+					this.micaPlugin.settings.storageFolder;
 				let moving = false;
 				let input: TextComponent | undefined;
 				setting
 					.addText((text) => {
 						input = text;
+						this.storageInput = text.inputEl;
 						text.setPlaceholder(DEFAULT_SETTINGS.storageFolder)
 							.setValue(draft)
 							.onChange((value) => {
 								draft = value;
+								this.storageDraft = value;
 							});
 					})
 					.addButton((button) => {
@@ -379,13 +572,15 @@ export class MicaSettingTab extends PluginSettingTab {
 							.setButtonText("Apply after restart")
 							.setCta()
 							.onClick(() => {
-								if (moving) return;
+								if (moving || !this.active()) return;
 								moving = true;
 								input?.setDisabled(true);
 								button.setDisabled(true);
 								void (async () => {
 									try {
 										await this.micaPlugin.changeStorageFolder(draft);
+										if (!this.active()) return;
+										if (this.storageDraft === draft) this.storageDraft = undefined;
 										draft =
 											this.micaPlugin.settings.pendingStorageFolder ??
 											this.micaPlugin.settings.storageFolder;
@@ -394,8 +589,10 @@ export class MicaSettingTab extends PluginSettingTab {
 										console.error("Mica: storage folder request failed", error);
 									} finally {
 										moving = false;
-										input?.setDisabled(false);
-										button.setDisabled(false);
+										if (this.active()) {
+											input?.setDisabled(false);
+											button.setDisabled(false);
+										}
 									}
 								})();
 							});
@@ -408,32 +605,32 @@ export class MicaSettingTab extends PluginSettingTab {
 
 		add(
 			"Auto-save versions",
-			"Snapshot a version as you edit content. Structural changes — adding empty tabs or cells, reordering, renaming — never create a version; only real edits do. Also toggleable per session from the dot in each block's footer.",
+			"Save a version after content edits, not when adding empty tabs or cells, reordering or renaming. This setting applies across the vault. You can also change it from the History chip’s context menu.",
 			(setting) => {
 				setting.addToggle((t) =>
-					t.setValue(s.autoSnapshotEnabled).onChange(async (v) => {
-						s.autoSnapshotEnabled = v;
-						await commit("autoSnapshotEnabled");
-						this.refreshSettings(); // reveal/hide the interval knob
-					}),
+					this.bindValue(
+						"autoSnapshotEnabled",
+						t,
+						t.toggleEl,
+						() => s.autoSnapshotEnabled,
+						(enabled) => this.setAutoSnapshotEnabled(enabled),
+					),
 				);
 			},
 		);
 
-		if (s.autoSnapshotEnabled) {
+		if (this.micaPlugin.readAcceptedSetting("autoSnapshotEnabled")) {
 			add(
 				"Idle before saving",
 				"How long after you stop editing before a version is saved (seconds).",
 				(setting) => {
 					setting.addSlider((sl) =>
-						sl
-							.setLimits(1, 15, 1)
-							.setValue(Math.round(s.snapshotDebounceMs / 1000))
-							.then(showSliderValue)
-							.onChange(async (v) => {
-								s.snapshotDebounceMs = v * 1000;
-								await commit("snapshotDebounceMs");
-							}),
+						this.bindSlider(
+							"snapshotDebounceMs",
+							sl.setLimits(1, Math.max(...this.snapshotDelaySeconds), 1),
+							() => Math.round(s.snapshotDebounceMs / 1000),
+							(seconds) => this.setSnapshotDelay(seconds),
+						),
 					);
 				},
 			);
@@ -443,25 +640,15 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Auto-add block ids",
 			"Stamp a stable id onto each block shortly after you edit, so history and inline editing work without running a command.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.autoAddIds).onChange(async (v) => {
-						s.autoAddIds = v;
-						await commit("autoAddIds");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("autoAddIds", t, t.toggleEl));
 			},
 		);
 
 		add(
 			"Reconcile history on startup",
-			"On vault open, re-home version histories whose notes were renamed or moved, and report orphans.",
+			"Check history when the vault opens. Duplicate notes or blocks may get new IDs and copies of their history. Keep saved history when notes move or are renamed.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.reconcileOnLoad).onChange(async (v) => {
-						s.reconcileOnLoad = v;
-						await commit("reconcileOnLoad");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("reconcileOnLoad", t, t.toggleEl));
 			},
 		);
 
@@ -473,15 +660,10 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Meld-style sub-line emphasis on changed lines: by word, by character, or off.",
 			(setting) => {
 				setting.addDropdown((d) =>
-					d
-						.addOption("word", "Word")
-						.addOption("char", "Character")
-						.addOption("none", "Off")
-						.setValue(s.diffRefine)
-						.onChange(async (v) => {
-							s.diffRefine = v as MicaSettings["diffRefine"];
-							await commit("diffRefine");
-						}),
+					this.bindDropdown(
+						"diffRefine",
+						d.addOption("word", "Word").addOption("char", "Character").addOption("none", "Off"),
+					),
 				);
 			},
 		);
@@ -492,11 +674,7 @@ export class MicaSettingTab extends PluginSettingTab {
 					.addOption("inline", "Inline")
 					.addOption("side-by-side", "Side by side")
 					.addOption("patch", "Patch")
-					.setValue(s.defaultDiffMode)
-					.onChange(async (v) => {
-						s.defaultDiffMode = v as MicaSettings["defaultDiffMode"];
-						await commit("defaultDiffMode");
-					}),
+					.then((d) => this.bindDropdown("defaultDiffMode", d)),
 			);
 		});
 
@@ -504,12 +682,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Show exact version times",
 			"Append the local date and time to each relative age in version history.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.showVersionExactTimestamps).onChange(async (v) => {
-						s.showVersionExactTimestamps = v;
-						await commit("showVersionExactTimestamps");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("showVersionExactTimestamps", t, t.toggleEl));
 			},
 		);
 
@@ -517,22 +690,12 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Hide mica syntax in diffs",
 			"Ignore layout lines (:::, tab:) when comparing — only real content differences show.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.diffHideSyntax).onChange(async (v) => {
-						s.diffHideSyntax = v;
-						await commit("diffHideSyntax");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("diffHideSyntax", t, t.toggleEl));
 			},
 		);
 
 		add("Ignore whitespace in diffs", "Collapse runs of spaces and tabs before comparing.", (setting) => {
-			setting.addToggle((t) =>
-				t.setValue(s.diffIgnoreWs).onChange(async (v) => {
-					s.diffIgnoreWs = v;
-					await commit("diffIgnoreWs");
-				}),
-			);
+			setting.addToggle((t) => this.bindField("diffIgnoreWs", t, t.toggleEl));
 		});
 
 		// ---------- Appearance ----------
@@ -551,18 +714,23 @@ export class MicaSettingTab extends PluginSettingTab {
 				`${pack.license.spdx} · ${size}${credit}${pack.license.note ? ` · ${pack.license.note}` : ""}`,
 				(setting) => {
 					setting.addToggle((toggle) =>
-						toggle.setValue(s.enabledIconPacks.includes(pack.id)).onChange(async (on) => {
-							const next = new Set(s.enabledIconPacks);
-							if (on) next.add(pack.id);
-							else {
-								next.delete(pack.id);
-								// Disabling releases whatever the pack had loaded.
-								forgetIconPack(pack.id);
-							}
-							s.enabledIconPacks = [...next];
-							await commitSetting(this.micaPlugin, "enabledIconPacks");
-							this.refreshSettings();
-						}),
+						this.bindValue(
+							"enabledIconPacks",
+							toggle,
+							toggle.toggleEl,
+							() => s.enabledIconPacks.includes(pack.id),
+							async (on) => {
+								const saved = await this.writeChoice("enabledIconPacks", (draft) => {
+									const next = new Set(draft.enabledIconPacks);
+									if (on) next.add(pack.id);
+									else next.delete(pack.id);
+									draft.enabledIconPacks = [...next];
+								});
+								// Disabling releases loaded data only if it remains disabled.
+								if (saved && !on && !s.enabledIconPacks.includes(pack.id)) forgetIconPack(pack.id);
+								this.refreshSettings();
+							},
+						),
 					);
 				},
 			);
@@ -572,61 +740,74 @@ export class MicaSettingTab extends PluginSettingTab {
 
 		group("Appearance");
 
+		let refreshAccent: (() => void) | undefined;
 		add(
 			"Theme",
-			"A named look. Each sets an accent that retints the whole block; “Match Obsidian” follows your theme's accent.",
+			"Match Obsidian follows your current theme. Graphite and Paper also adapt to light and dark mode. This only styles Mica.",
 			(setting) => {
-				setting.setClass("mica-setting-stack").then((setting) => {
-					const gallery = setting.settingEl.createDiv({ cls: "mica-theme-gallery" });
-					const paintGallery = (): void => {
-						gallery.empty();
-						for (const t of MICA_THEMES) {
-							const card = gallery.createEl("button", {
-								cls: `mica-theme-card mica-theme-${t.id} ${s.theme === t.id ? "is-on" : ""}`,
-								attr: { type: "button", "aria-label": `Use the ${t.name} theme` },
-							});
-							const mini = card.createDiv({ cls: "mica-theme-mini" });
-							const tabs = mini.createDiv({ cls: "mica-theme-mini-tabs" });
-							tabs.createSpan({ cls: "is-active" });
-							tabs.createSpan();
-							tabs.createSpan();
-							mini.createDiv({ cls: "mica-theme-mini-body" });
-							card.createDiv({ cls: "mica-theme-card-name", text: t.name });
-							card.addEventListener("click", () => {
-								s.theme = t.id;
-								void commit("theme")
-									.then(paintGallery)
-									.catch((error: unknown) => {
-										const detail = error instanceof Error ? error.message : String(error);
-										console.error("Mica: could not update theme", error);
-										new Notice(`Mica: could not update theme — ${detail}`);
-									});
-							});
-						}
-					};
-					paintGallery();
+				setting.setClass("mica-setting-stack");
+				const gallery = setting.settingEl.createDiv({
+					cls: "mica-theme-gallery",
+					attr: { role: "group", "aria-label": "Mica themes" },
 				});
+				const markSelected = (button: HTMLButtonElement) => {
+					gallery.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+					button.setAttribute("aria-pressed", "true");
+				};
+				const choices = new Map<string, HTMLButtonElement>();
+				const refresh = () => {
+					markSelected(choices.get(s.theme) ?? choices.get("default")!);
+					if (!s.accentColor) refreshAccent?.();
+				};
+				this.project(gallery, "theme", refresh);
+				for (const { id, name } of MICA_THEMES) {
+					const card = gallery.createEl("button", {
+						cls: "clickable-icon mica-theme-card mica-theme-" + id,
+						attr: { type: "button", "aria-label": name, "aria-pressed": String(s.theme === id) },
+					});
+					const mini = card.createSpan({ cls: "mica-theme-mini", attr: { "aria-hidden": "true" } });
+					const tabs = mini.createSpan({ cls: "mica-theme-mini-tabs" });
+					tabs.createSpan({ cls: "is-active" });
+					tabs.createSpan();
+					tabs.createSpan();
+					const body = mini.createSpan({ cls: "mica-theme-mini-body" });
+					body.createSpan();
+					body.createSpan();
+					const caption = card.createSpan({ cls: "mica-theme-card-name", text: name });
+					setIcon(caption.createSpan({ cls: "mica-theme-check", attr: { "aria-hidden": "true" } }), "check");
+					choices.set(id, card);
+					card.addEventListener("click", () => {
+						if (!this.active() || !gallery.isConnected || card.getAttribute("aria-pressed") === "true")
+							return;
+						markSelected(card);
+						void this.saveChoice("theme", id).then(() => {
+							if (this.active() && gallery.isConnected) refresh();
+						});
+					});
+				}
 			},
 		);
 
 		add(
 			"Accent color",
-			"Override the theme's accent — it drives tabs, borders, and state. Reset to follow the theme.",
+			"Overrides the selected palette until you reset it. Individual blocks can also have their own accent.",
 			(setting) => {
 				setting
-					.addColorPicker((c) =>
-						c.setValue(this.resolvedAccent()).onChange(async (v) => {
-							s.accentColor = v;
-							await commit("accentColor");
-						}),
-					)
+					.addColorPicker((c) => {
+						refreshAccent = this.bindValue(
+							"accentColor",
+							c,
+							setting.controlEl,
+							() => this.resolvedAccent(),
+							(v) => commit("accentColor", v),
+						);
+					})
 					.addExtraButton((b) =>
 						b
 							.setIcon("rotate-ccw")
 							.setTooltip("Follow the theme's accent")
 							.onClick(async () => {
-								s.accentColor = "";
-								await commit("accentColor");
+								await commit("accentColor", "");
 								this.refreshSettings();
 							}),
 					);
@@ -635,28 +816,12 @@ export class MicaSettingTab extends PluginSettingTab {
 
 		add("Density", "Comfortable or compact padding and control sizes.", (setting) => {
 			setting.addDropdown((d) =>
-				d
-					.addOption("comfortable", "Comfortable")
-					.addOption("compact", "Compact")
-					.setValue(s.density)
-					.onChange(async (v) => {
-						s.density = v as MicaDensity;
-						await commit("density");
-					}),
+				this.bindDropdown("density", d.addOption("comfortable", "Comfortable").addOption("compact", "Compact")),
 			);
 		});
 
 		add("Corner radius", "Roundness of the block's corners (px).", (setting) => {
-			setting.addSlider((sl) =>
-				sl
-					.setLimits(0, 20, 1)
-					.setValue(s.cardRadiusPx)
-					.then(showSliderValue)
-					.onChange(async (v) => {
-						s.cardRadiusPx = v;
-						await commit("cardRadiusPx");
-					}),
-			);
+			setting.addSlider((sl) => this.bindSliderField("cardRadiusPx", sl.setLimits(0, 20, 1)));
 		});
 
 		add(
@@ -668,11 +833,7 @@ export class MicaSettingTab extends PluginSettingTab {
 						.addOption("connected", "Connected")
 						.addOption("underline", "Underline")
 						.addOption("pill", "Pill")
-						.setValue(s.tabStyle)
-						.onChange(async (v) => {
-							s.tabStyle = v as MicaTabStyle;
-							await commit("tabStyle");
-						}),
+						.then((d) => this.bindDropdown("tabStyle", d)),
 				);
 			},
 		);
@@ -682,15 +843,10 @@ export class MicaSettingTab extends PluginSettingTab {
 			"The per-block bar with the name and action menu: show on hover, always, or never.",
 			(setting) => {
 				setting.addDropdown((d) =>
-					d
-						.addOption("hover", "On hover")
-						.addOption("always", "Always")
-						.addOption("never", "Never")
-						.setValue(s.blockHeaderMode)
-						.onChange(async (v) => {
-							s.blockHeaderMode = v as MicaSettings["blockHeaderMode"];
-							await commit("blockHeaderMode");
-						}),
+					this.bindDropdown(
+						"blockHeaderMode",
+						d.addOption("hover", "On hover").addOption("always", "Always").addOption("never", "Never"),
+					),
 				);
 			},
 		);
@@ -700,14 +856,10 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Which corner a section's drag grip and action menu (and a cell's controls) appear in.",
 			(setting) => {
 				setting.addDropdown((d) =>
-					d
-						.addOption("right", "Top right")
-						.addOption("left", "Top left")
-						.setValue(s.dragHandlePosition)
-						.onChange(async (v) => {
-							s.dragHandlePosition = v as MicaSettings["dragHandlePosition"];
-							await commit("dragHandlePosition");
-						}),
+					this.bindDropdown(
+						"dragHandlePosition",
+						d.addOption("right", "Top right").addOption("left", "Top left"),
+					),
 				);
 			},
 		);
@@ -717,14 +869,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Open section, grid, cell, and tab ellipsis menus on click or after a short hover. Click always works.",
 			(setting) => {
 				setting.addDropdown((d) =>
-					d
-						.addOption("click", "Click")
-						.addOption("hover", "Hover")
-						.setValue(s.actionMenuTrigger)
-						.onChange(async (v) => {
-							s.actionMenuTrigger = v as MicaSettings["actionMenuTrigger"];
-							await commit("actionMenuTrigger");
-						}),
+					this.bindDropdown("actionMenuTrigger", d.addOption("click", "Click").addOption("hover", "Hover")),
 				);
 			},
 		);
@@ -734,14 +879,10 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Show copy, edit, fold, and other actions directly when they fit, or always keep secondary actions in the three-dot menu. Tabs are always menu-only; drag stays direct.",
 			(setting) => {
 				setting.addDropdown((d) =>
-					d
-						.addOption("responsive", "Responsive")
-						.addOption("menu-only", "Always use three-dot menu")
-						.setValue(s.entityActionLayout)
-						.onChange(async (v) => {
-							s.entityActionLayout = v as MicaSettings["entityActionLayout"];
-							await commit("entityActionLayout");
-						}),
+					this.bindDropdown(
+						"entityActionLayout",
+						d.addOption("responsive", "Responsive").addOption("menu-only", "Always use three-dot menu"),
+					),
 				);
 			},
 		);
@@ -750,12 +891,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Show tab action dots on hover",
 			"Reveal each tab’s three-dot action menu on hover or keyboard focus. Right-click and keyboard context-menu access remain available when disabled.",
 			(setting) => {
-				setting.addToggle((toggle) =>
-					toggle.setValue(s.showTabActionMenuOnHover).onChange(async (value) => {
-						s.showTabActionMenuOnHover = value;
-						await commit("showTabActionMenuOnHover");
-					}),
-				);
+				setting.addToggle((toggle) => this.bindField("showTabActionMenuOnHover", toggle, toggle.toggleEl));
 			},
 		);
 
@@ -773,12 +909,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Animations",
 			"Subtle motion on tab switches and version saves. Always off if your system prefers reduced motion.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.animations).onChange(async (v) => {
-						s.animations = v;
-						await commit("animations");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("animations", t, t.toggleEl));
 			},
 		);
 
@@ -786,12 +917,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Version chip on blocks",
 			"Show the history-count chip (and unsaved-changes dot) in each block's footer.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.showVersionChip).onChange(async (v) => {
-						s.showVersionChip = v;
-						await commit("showVersionChip");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("showVersionChip", t, t.toggleEl));
 			},
 		);
 
@@ -804,11 +930,7 @@ export class MicaSettingTab extends PluginSettingTab {
 						.addOption("contextual", "Contextual status dock")
 						.addOption("jumps-only", "Jump controls only")
 						.addOption("off", "Off")
-						.setValue(s.longBlockControls)
-						.onChange(async (value) => {
-							s.longBlockControls = value as MicaSettings["longBlockControls"];
-							await commit("longBlockControls");
-						}),
+						.then((dropdown) => this.bindDropdown("longBlockControls", dropdown)),
 				);
 			},
 		);
@@ -822,11 +944,7 @@ export class MicaSettingTab extends PluginSettingTab {
 						.addOption("contextual", "Follow reading context")
 						.addOption("block", "Always copy the whole block")
 						.addOption("manual", "Manual scope only")
-						.setValue(s.dockCopyTargetMode)
-						.onChange(async (value) => {
-							s.dockCopyTargetMode = value as DockCopyTargetMode;
-							await commit("dockCopyTargetMode");
-						}),
+						.then((dropdown) => this.bindDropdown("dockCopyTargetMode", dropdown)),
 				);
 			},
 		);
@@ -841,17 +959,12 @@ export class MicaSettingTab extends PluginSettingTab {
 						.addOption("frosted", "Frosted glass")
 						.addOption("accent", "Block accent")
 						.addOption("custom", "Custom colors")
-						.setValue(s.dockSurface)
-						.onChange(async (value) => {
-							s.dockSurface = value as DockSurfaceMode;
-							await commit("dockSurface");
-							this.refreshSettings();
-						}),
+						.then((dropdown) => this.bindDropdown("dockSurface", dropdown, () => this.refreshSettings())),
 				);
 			},
 		);
 
-		if (s.dockSurface === "custom") {
+		if (this.micaPlugin.readAcceptedSetting("dockSurface") === "custom") {
 			add(
 				"Custom dock colors",
 				"Background and foreground for the floating dock. The preview warns when contrast is low.",
@@ -859,18 +972,30 @@ export class MicaSettingTab extends PluginSettingTab {
 					setting
 						.setClass("mica-setting-stack")
 						.addColorPicker((picker) =>
-							picker.setValue(s.dockCustomBackground).onChange(async (value) => {
-								s.dockCustomBackground = value;
-								await commit("dockCustomBackground");
-								this.paintDockContrast(setting.settingEl);
-							}),
+							this.bindValue(
+								"dockCustomBackground",
+								picker,
+								setting.controlEl,
+								() => s.dockCustomBackground,
+								async (value) => {
+									await commit("dockCustomBackground", value);
+									this.paintDockContrast(setting.settingEl);
+								},
+								() => this.paintDockContrast(setting.settingEl),
+							),
 						)
 						.addColorPicker((picker) =>
-							picker.setValue(s.dockCustomForeground).onChange(async (value) => {
-								s.dockCustomForeground = value;
-								await commit("dockCustomForeground");
-								this.paintDockContrast(setting.settingEl);
-							}),
+							this.bindValue(
+								"dockCustomForeground",
+								picker,
+								setting.controlEl,
+								() => s.dockCustomForeground,
+								async (value) => {
+									await commit("dockCustomForeground", value);
+									this.paintDockContrast(setting.settingEl);
+								},
+								() => this.paintDockContrast(setting.settingEl),
+							),
 						)
 						.then((setting) => {
 							const preview = setting.settingEl.createDiv({ cls: "mica-dock-settings-preview" });
@@ -900,26 +1025,12 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Structural outlines",
 			"Draw subtle borders around tabs, sections, and grid cells so the structure is always visible. Each block can override this via its appearance popover.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.showOutlines).onChange(async (v) => {
-						s.showOutlines = v;
-						await commit("showOutlines");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("showOutlines", t, t.toggleEl));
 			},
 		);
 
 		add("Tab spacing", "Gap between tab chips in the tab bar.", (setting) => {
-			setting.addSlider((sl) =>
-				sl
-					.setLimits(0, 24, 1)
-					.setValue(s.tabGapPx)
-					.then(showSliderValue)
-					.onChange(async (v) => {
-						s.tabGapPx = v;
-						await commit("tabGapPx");
-					}),
-			);
+			setting.addSlider((sl) => this.bindSliderField("tabGapPx", sl.setLimits(0, 24, 1)));
 		});
 
 		add(
@@ -927,27 +1038,16 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Limit a tab or grid cell's height and scroll past it, instead of letting it grow unbounded.",
 			(setting) => {
 				setting.addToggle((t) =>
-					t.setValue(s.limitContentHeight).onChange(async (v) => {
-						s.limitContentHeight = v;
-						await commit("limitContentHeight");
-						this.refreshSettings(); // reveal/hide the height knob
-					}),
+					this.bindField("limitContentHeight", t, t.toggleEl, () => this.refreshSettings()),
 				);
 			},
 		);
 
-		if (s.limitContentHeight) {
+		// These dependent definitions enter the native Settings index only once
+		// their owning choice is saved; the toggles still show pending changes.
+		if (this.micaPlugin.readAcceptedSetting("limitContentHeight")) {
 			add("Content max height", "Height (px) at which a tab/cell starts scrolling.", (setting) => {
-				setting.addSlider((sl) =>
-					sl
-						.setLimits(120, 1200, 20)
-						.setValue(s.contentMaxHeightPx)
-						.then(showSliderValue)
-						.onChange(async (v) => {
-							s.contentMaxHeightPx = v;
-							await commit("contentMaxHeightPx");
-						}),
-				);
+				setting.addSlider((sl) => this.bindSliderField("contentMaxHeightPx", sl.setLimits(120, 1200, 20)));
 			});
 		}
 
@@ -963,12 +1063,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Include Mica layout syntax",
 			"Keep tab, grid, and cell wrapper lines in section copies. Standard Markdown such as callouts and code fences is always preserved.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.copyIncludeMicaSyntax).onChange(async (v) => {
-						s.copyIncludeMicaSyntax = v;
-						await commit("copyIncludeMicaSyntax");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("copyIncludeMicaSyntax", t, t.toggleEl));
 			},
 		);
 
@@ -976,12 +1071,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Wrap copies in an outer Mica block",
 			"Put copied content inside a safely sized Mica code fence. The source block id and appearance attributes are never copied.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.copyIncludeOuterContainer).onChange(async (v) => {
-						s.copyIncludeOuterContainer = v;
-						await commit("copyIncludeOuterContainer");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("copyIncludeOuterContainer", t, t.toggleEl));
 			},
 		);
 
@@ -990,29 +1080,21 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Prefix copied lines with aligned plain-text numbers, such as “10 │ text”.",
 			(setting) => {
 				setting.addToggle((t) =>
-					t.setValue(s.copyIncludeLineNumbers).onChange(async (v) => {
-						s.copyIncludeLineNumbers = v;
-						await commit("copyIncludeLineNumbers");
-						this.refreshSettings();
-					}),
+					this.bindField("copyIncludeLineNumbers", t, t.toggleEl, () => this.refreshSettings()),
 				);
 			},
 		);
 
-		if (s.copyIncludeLineNumbers) {
+		if (this.micaPlugin.readAcceptedSetting("copyIncludeLineNumbers")) {
 			add(
 				"Lines to number",
 				"Number authored content only, or every final line including Mica wrappers.",
 				(setting) => {
 					setting.addDropdown((d) =>
-						d
-							.addOption("content", "Content only")
-							.addOption("output", "Complete copied output")
-							.setValue(s.copyLineNumberScope)
-							.onChange(async (v) => {
-								s.copyLineNumberScope = v as MicaSettings["copyLineNumberScope"];
-								await commit("copyLineNumberScope");
-							}),
+						this.bindDropdown(
+							"copyLineNumberScope",
+							d.addOption("content", "Content only").addOption("output", "Complete copied output"),
+						),
 					);
 				},
 			);
@@ -1030,18 +1112,14 @@ export class MicaSettingTab extends PluginSettingTab {
 						.addOption("nothing", "Keep editing")
 						.addOption("cancel", "Discard changes")
 						.addOption("save", "Save & close")
-						.setValue(s.editorClickOutside)
-						.onChange(async (v) => {
-							s.editorClickOutside = v as MicaSettings["editorClickOutside"];
-							await commit("editorClickOutside");
-						}),
+						.then((d) => this.bindDropdown("editorClickOutside", d)),
 				);
 			},
 		);
 
 		add(
 			"Editor save shortcut",
-			"The key that saves and closes an editor. New editors, placeholders, and tooltips use the selected shortcut. Esc always cancels.",
+			"The key that saves and closes an editor. New editors, placeholders, and tooltips use the selected shortcut. In the lightbox, Esc closes search or a picker first and asks before discarding edits.",
 			(setting) => {
 				setting.addDropdown((d) =>
 					d
@@ -1049,11 +1127,7 @@ export class MicaSettingTab extends PluginSettingTab {
 						.addOption("mod-s", "Ctrl/Cmd+S")
 						.addOption("shift-enter", "Shift+Enter")
 						.addOption("none", "None (buttons only)")
-						.setValue(s.saveShortcut)
-						.onChange(async (v) => {
-							s.saveShortcut = v as MicaSettings["saveShortcut"];
-							await commit("saveShortcut");
-						}),
+						.then((d) => this.bindDropdown("saveShortcut", d)),
 				);
 			},
 		);
@@ -1062,12 +1136,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Editor grows with content",
 			"The inline editor expands as you type (up to its max); off = a fixed height with a scrollbar.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.editorAutosize).onChange(async (v) => {
-						s.editorAutosize = v;
-						await commit("editorAutosize");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("editorAutosize", t, t.toggleEl));
 			},
 		);
 
@@ -1075,16 +1144,7 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Editor max height",
 			"Where the inline editor stops growing and scrolls (px). Drag its corner to resize within this bound.",
 			(setting) => {
-				setting.addSlider((sl) =>
-					sl
-						.setLimits(120, 1200, 20)
-						.setValue(s.editorMaxHeightPx)
-						.then(showSliderValue)
-						.onChange(async (v) => {
-							s.editorMaxHeightPx = v;
-							await commit("editorMaxHeightPx");
-						}),
-				);
+				setting.addSlider((sl) => this.bindSliderField("editorMaxHeightPx", sl.setLimits(120, 1200, 20)));
 			},
 		);
 
@@ -1092,34 +1152,19 @@ export class MicaSettingTab extends PluginSettingTab {
 			"Line numbers",
 			"Show line numbers in every Mica source editor: text, cells, combined sections, callouts, code blocks, whole blocks, and version branches. Also toggleable from editor chrome.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.editorLineNumbers).onChange(async (v) => {
-						s.editorLineNumbers = v;
-						await commit("editorLineNumbers");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("editorLineNumbers", t, t.toggleEl));
 			},
 		);
 
 		add("Whitespace characters", "Render spaces and tabs visibly in every Mica source editor.", (setting) => {
-			setting.addToggle((t) =>
-				t.setValue(s.editorWhitespace).onChange(async (v) => {
-					s.editorWhitespace = v;
-					await commit("editorWhitespace");
-				}),
-			);
+			setting.addToggle((t) => this.bindField("editorWhitespace", t, t.toggleEl));
 		});
 
 		add(
 			"Style Markdown while editing",
 			"Keep source markers visible while applying bold, italic, comment, link, quote, and heading styling.",
 			(setting) => {
-				setting.addToggle((t) =>
-					t.setValue(s.editorLiveSyntaxStyling).onChange(async (v) => {
-						s.editorLiveSyntaxStyling = v;
-						await commit("editorLiveSyntaxStyling");
-					}),
-				);
+				setting.addToggle((t) => this.bindField("editorLiveSyntaxStyling", t, t.toggleEl));
 			},
 		);
 
@@ -1143,12 +1188,7 @@ export class MicaSettingTab extends PluginSettingTab {
 				setting
 					.setClass("mica-setting-stack")
 					.addTextArea((t) => {
-						t.setPlaceholder(OBSIDIAN_CALLOUT_TYPES)
-							.setValue(s.versionCalloutTypes)
-							.onChange(async (v) => {
-								s.versionCalloutTypes = v;
-								await commit("versionCalloutTypes");
-							});
+						this.bindField("versionCalloutTypes", t.setPlaceholder(OBSIDIAN_CALLOUT_TYPES), t.inputEl);
 						t.inputEl.rows = 3;
 						t.inputEl.addClass("mica-settings-wide");
 					})
@@ -1157,8 +1197,7 @@ export class MicaSettingTab extends PluginSettingTab {
 							.setIcon("reset")
 							.setTooltip("Reset to all built-in Obsidian callout types")
 							.onClick(async () => {
-								s.versionCalloutTypes = OBSIDIAN_CALLOUT_TYPES;
-								await commit("versionCalloutTypes");
+								await commit("versionCalloutTypes", OBSIDIAN_CALLOUT_TYPES);
 								this.refreshSettings();
 							}),
 					);
@@ -1170,217 +1209,56 @@ export class MicaSettingTab extends PluginSettingTab {
 	/** A compact two-pane chooser. Preferences hide action groups rather than
 	 * storing a whitelist, so future actions remain discoverable by default. */
 	private renderSectionActionEditor(containerEl: HTMLElement): void {
-		const s = this.micaPlugin.settings;
-		const hidden = new Set<SectionActionPreferenceId>(s.hiddenSectionActions);
-		const root = containerEl.createDiv({ cls: "mica-ribbon-editor mica-section-action-editor" });
-		let selectedHidden: SectionActionPreferenceId | null = null;
-		let selectedShown: SectionActionPreferenceId | null = null;
-
-		const save = async (): Promise<void> => {
-			s.hiddenSectionActions = SECTION_ACTION_OPTIONS.map((option) => option.id).filter((id) => hidden.has(id));
-			await commitSetting(this.micaPlugin, "hiddenSectionActions");
+		const ids = SECTION_ACTION_OPTIONS.map(({ id }) => id);
+		const shown = (settings: MicaSettings) => {
+			const hidden = new Set(settings.hiddenSectionActions);
+			return actionRows(ids.filter((id) => !hidden.has(id)));
 		};
-
-		const paint = (): void => {
-			root.empty();
-			const makePane = (
-				title: string,
-				options: readonly (typeof SECTION_ACTION_OPTIONS)[number][],
-				selected: SectionActionPreferenceId | null,
-				onSelect: (id: SectionActionPreferenceId) => void,
-				onActivate: (id: SectionActionPreferenceId) => void,
-			): void => {
-				const pane = root.createDiv({ cls: "mica-ribbon-pane" });
-				pane.createDiv({ cls: "mica-ribbon-title", text: title });
-				const list = pane.createDiv({ cls: "mica-ribbon-list" });
-				for (const option of options) {
-					const row = list.createEl("button", {
-						cls: `clickable-icon mica-ribbon-item ${selected === option.id ? "is-selected" : ""}`,
-						attr: { type: "button" },
-					});
-					setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), option.icon);
-					row.createSpan({ text: option.label });
-					row.addEventListener("click", () => onSelect(option.id));
-					row.addEventListener("dblclick", () => onActivate(option.id));
-				}
-				if (!options.length)
-					list.createDiv({
-						cls: "mica-section-action-empty",
-						text: title === "Hidden" ? "No actions hidden" : "Only drag and drop remains",
-					});
-			};
-
-			makePane(
-				"Hidden",
-				SECTION_ACTION_OPTIONS.filter((option) => hidden.has(option.id)),
-				selectedHidden,
-				(id) => {
-					selectedHidden = id;
-					selectedShown = null;
-					paint();
-				},
-				(id) => {
-					hidden.delete(id);
-					selectedHidden = null;
-					void save().then(paint);
-				},
-			);
-
-			const mid = root.createDiv({ cls: "mica-ribbon-mid" });
-			const midButton = (icon: string, label: string, run: () => void): void => {
-				const button = mid.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(button, icon);
-				button.addEventListener("click", () => {
-					run();
-					void save().then(paint);
-				});
-			};
-			midButton("chevron-right", "Show selected action", () => {
-				if (selectedHidden) hidden.delete(selectedHidden);
-				selectedHidden = null;
-			});
-			midButton("chevron-left", "Hide selected action", () => {
-				if (selectedShown) hidden.add(selectedShown);
-				selectedShown = null;
-			});
-			midButton("chevrons-right", "Show every section action", () => {
-				hidden.clear();
-				selectedHidden = null;
-			});
-			midButton("chevrons-left", "Hide every optional section action", () => {
-				for (const option of SECTION_ACTION_OPTIONS) hidden.add(option.id);
-				selectedShown = null;
-			});
-			midButton("rotate-ccw", "Reset section actions", () => {
-				hidden.clear();
-				selectedHidden = null;
-				selectedShown = null;
-			});
-
-			makePane(
-				"Shown on sections",
-				SECTION_ACTION_OPTIONS.filter((option) => !hidden.has(option.id)),
-				selectedShown,
-				(id) => {
-					selectedShown = id;
-					selectedHidden = null;
-					paint();
-				},
-				(id) => {
-					hidden.add(id);
-					selectedShown = null;
-					void save().then(paint);
-				},
-			);
-		};
-		paint();
+		const refresh = actionComposer(containerEl, {
+			className: "mica-section-action-editor",
+			options: SECTION_ACTION_OPTIONS,
+			current: () => shown(this.micaPlugin.settings),
+			active: this.active,
+			defaults: ids,
+			available: "Hidden",
+			chosen: "Shown on sections",
+			empty: ["No actions hidden", "Only drag and drop remains"],
+			add: "Show selected action",
+			remove: "Hide selected action",
+			bulk: ["Show every section action", "Hide every optional section action"],
+			reset: "Reset section actions",
+			save: (edit) =>
+				this.writeChoice("hiddenSectionActions", (draft) => {
+					const included = new Set(edit(shown(draft)).map(({ id }) => id));
+					draft.hiddenSectionActions = ids.filter((id) => !included.has(id));
+				}),
+		});
+		this.project(containerEl, "hiddenSectionActions", refresh);
 	}
 
 	private renderDockActionEditor(containerEl: HTMLElement): void {
-		const s = this.micaPlugin.settings;
-		const root = containerEl.createDiv({ cls: "mica-ribbon-editor mica-dock-action-editor" });
-		let selectedAvailable: DockActionId | null = null;
-		let selectedCurrent = -1;
-
-		const save = async (): Promise<void> => {
-			await commitSetting(this.micaPlugin, "dockActionLayout");
-		};
-		const paint = (): void => {
-			root.empty();
-			const available = root.createDiv({ cls: "mica-ribbon-pane" });
-			available.createDiv({ cls: "mica-ribbon-title", text: "Available controls" });
-			const availableList = available.createDiv({ cls: "mica-ribbon-list" });
-			for (const option of DOCK_ACTION_OPTIONS.filter((item) => !s.dockActionLayout.includes(item.id))) {
-				const row = availableList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedAvailable === option.id ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), option.icon);
-				row.createSpan({ text: option.label });
-				row.addEventListener("click", () => {
-					selectedAvailable = option.id;
-					selectedCurrent = -1;
-					paint();
-				});
-				row.addEventListener("dblclick", () => {
-					s.dockActionLayout.push(option.id);
-					selectedAvailable = null;
-					void save().then(paint);
-				});
-			}
-
-			const middle = root.createDiv({ cls: "mica-ribbon-mid" });
-			const middleButton = (icon: string, label: string, run: () => void): void => {
-				const button = middle.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(button, icon);
-				button.addEventListener("click", () => {
-					run();
-					void save().then(paint);
-				});
-			};
-			middleButton("chevron-right", "Add selected control", () => {
-				if (selectedAvailable) s.dockActionLayout.push(selectedAvailable);
-				selectedAvailable = null;
-			});
-			middleButton("chevron-left", "Remove selected control", () => {
-				if (selectedCurrent >= 0) s.dockActionLayout.splice(selectedCurrent, 1);
-				selectedCurrent = -1;
-			});
-			middleButton("rotate-ccw", "Reset dock controls", () => {
-				s.dockActionLayout = [...DEFAULT_DOCK_ACTION_LAYOUT];
-				selectedAvailable = null;
-				selectedCurrent = -1;
-			});
-
-			const current = root.createDiv({ cls: "mica-ribbon-pane" });
-			current.createDiv({ cls: "mica-ribbon-title", text: "Your dock (in order)" });
-			const currentList = current.createDiv({ cls: "mica-ribbon-list" });
-			s.dockActionLayout.forEach((id, index) => {
-				const option = DOCK_ACTION_OPTIONS.find((item) => item.id === id);
-				if (!option) return;
-				const row = currentList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedCurrent === index ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), option.icon);
-				row.createSpan({ text: option.label });
-				row.addEventListener("click", () => {
-					selectedCurrent = index;
-					selectedAvailable = null;
-					paint();
-				});
-			});
-			const order = current.createDiv({ cls: "mica-ribbon-order" });
-			const orderButton = (icon: string, label: string, delta: -1 | 1): void => {
-				const button = order.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(button, icon);
-				button.addEventListener("click", () => {
-					const next = selectedCurrent + delta;
-					if (selectedCurrent < 0 || next < 0 || next >= s.dockActionLayout.length) return;
-					[s.dockActionLayout[selectedCurrent], s.dockActionLayout[next]] = [
-						s.dockActionLayout[next],
-						s.dockActionLayout[selectedCurrent],
-					];
-					selectedCurrent = next;
-					void save().then(paint);
-				});
-			};
-			orderButton("arrow-up", "Move selected control up", -1);
-			orderButton("arrow-down", "Move selected control down", 1);
-		};
-		paint();
+		const refresh = actionComposer(containerEl, {
+			className: "mica-dock-action-editor",
+			options: DOCK_ACTION_OPTIONS,
+			current: () => actionRows(this.micaPlugin.settings.dockActionLayout),
+			active: this.active,
+			defaults: DEFAULT_DOCK_ACTION_LAYOUT,
+			available: "Available controls",
+			chosen: "Your dock (in order)",
+			add: "Add selected control",
+			remove: "Remove selected control",
+			reset: "Reset dock controls",
+			move: ["Move selected control up", "Move selected control down"],
+			save: (edit) =>
+				this.writeChoice("dockActionLayout", (draft) => {
+					draft.dockActionLayout = edit(actionRows(draft.dockActionLayout)).map(({ id }) => id);
+				}),
+		});
+		this.project(containerEl, "dockActionLayout", refresh);
 	}
 
 	private paintDockContrast(containerEl: HTMLElement): void {
+		if (!this.active()) return;
 		const preview = containerEl.querySelector<HTMLElement>(".mica-dock-settings-preview");
 		const status = containerEl.querySelector<HTMLElement>("[data-mica-dock-contrast]");
 		if (!preview || !status) return;
@@ -1394,146 +1272,115 @@ export class MicaSettingTab extends PluginSettingTab {
 		status.toggleClass("is-warning", ratio !== null && ratio < 4.5);
 	}
 
-	/**
-	 * The ribbon composer: available items on the left, the current toolbar on
-	 * the right, arrows in the middle (add / remove / add-all / remove-all),
-	 * reorder buttons, a separator well, and user-defined template buttons.
-	 */
 	private renderToolbarEditor(containerEl: HTMLElement): void {
-		const s = this.micaPlugin.settings;
-		const save = (): Promise<void> => commitSetting(this.micaPlugin, "toolbarLayout");
-
-		const root = containerEl.createDiv({ cls: "mica-ribbon-editor" });
-		let selectedAvail: string | null = null;
-		let selectedCurrent = -1;
-
-		const catalog = (): { id: string; icon: string; label: string }[] => [
-			...builtinTools().map((t) => ({ id: t.id, icon: t.icon, label: t.label })),
-			...s.customTools.map((c) => ({ id: `custom:${c.id}`, icon: c.icon || "sparkles", label: c.name })),
+		const plugin = this.micaPlugin;
+		const customIds = (tools: readonly CustomTool[]) => new Set(tools.map(({ id }) => `custom:${id}`));
+		const toolbarOptions = (tools: readonly CustomTool[]) => [
+			{ id: "|", icon: "separator-vertical", label: "Separator" },
+			...builtinTools(),
+			...tools.map((tool) => ({ id: "custom:" + tool.id, icon: tool.icon || "sparkles", label: tool.name })),
 		];
-		const labelOf = (id: string): { icon: string; label: string } => {
-			if (id === "|") return { icon: "separator-vertical", label: "Separator" };
-			return catalog().find((t) => t.id === id) ?? { icon: "help-circle", label: id };
+		const captureCatalog = () => {
+			const tools = plugin.settings.customTools;
+			const known = customIds(tools);
+			// A tool with an accepted slot but absent from this view can
+			// return on Delete rejection. Tools created after this view
+			// mounted must not be mistaken for those restored slots.
+			const hiddenPlacements = new Set(
+				plugin.acceptedToolbarSettingsRows
+					.filter(({ id }) => id.startsWith("custom:") && !known.has(id))
+					.map(({ key }) => key),
+			);
+			return { known, hiddenPlacements, options: toolbarOptions(tools) };
 		};
+		let catalog = captureCatalog();
+		const unseen = ({ id }: ActionRow<string>, current: ReadonlySet<string>, known: ReadonlySet<string>) =>
+			current.has(id) && !known.has(id);
+		const refresh = actionComposer(containerEl, {
+			className: "mica-toolbar-action-editor",
+			options: catalog.options,
+			current: () => {
+				const current = customIds(plugin.settings.customTools);
+				return plugin.toolbarSettingsRows.filter((row) => !unseen(row, current, catalog.known));
+			},
+			active: this.active,
+			defaults: DEFAULT_TOOLBAR_LAYOUT,
+			available: "Available",
+			chosen: "Your toolbar (in order)",
+			add: "Add selected",
+			remove: "Remove selected",
+			bulk: ["Add everything", "Empty the toolbar"],
+			reset: "Reset to the default layout",
+			move: ["Move up", "Move down"],
+			repeat: "|",
+			save: (edit) => {
+				// A repaint must not retroactively change which tools a queued
+				// action could see when the user submitted it.
+				const { known, hiddenPlacements } = catalog;
+				return this.persist("toolbarLayout", () =>
+					plugin.saveToolbarSettings((rows, draft) => {
+						const current = customIds(draft.customTools);
+						const hidden = rows.filter((row) => unseen(row, current, known));
+						const protectedKeys = new Set(
+							hidden.filter(({ key }) => hiddenPlacements.has(key)).map(({ key }) => key),
+						);
+						const edited = edit(rows.filter((row) => !unseen(row, current, known))).filter(
+							({ id }) => !known.has(id) || current.has(id),
+						);
+						return [
+							...preserveActionSlots(rows, edited, protectedKeys),
+							...hidden.filter(({ key }) => !protectedKeys.has(key)),
+						];
+					}),
+				);
+			},
+		});
+		this.project(containerEl, "toolbarLayout", () => refresh());
+		this.project(containerEl, "customTools", () => {
+			catalog = captureCatalog();
+			refresh(catalog.options);
+		});
+	}
 
-		const paint = (): void => {
-			root.empty();
-			const avail = root.createDiv({ cls: "mica-ribbon-pane" });
-			avail.createDiv({ cls: "mica-ribbon-title", text: "Available" });
-			const availList = avail.createDiv({ cls: "mica-ribbon-list" });
-			const inLayout = new Set(s.toolbarLayout.filter((x) => x !== "|"));
-			const availIds = [
-				"|",
-				...catalog()
-					.map((t) => t.id)
-					.filter((id) => !inLayout.has(id)),
-			];
-			for (const id of availIds) {
-				const { icon, label } = labelOf(id);
-				const row = availList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedAvail === id ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), icon);
-				row.createSpan({ text: id === "|" ? "Separator (repeatable)" : label });
-				row.addEventListener("click", () => {
-					selectedAvail = id;
-					selectedCurrent = -1;
-					paint();
-				});
-				row.addEventListener("dblclick", () => {
-					s.toolbarLayout.push(id);
-					void save().then(paint);
+	private async changeTools(edit: SettingsEdit): Promise<boolean> {
+		const saved = await this.writeChoice("customTools", edit);
+		if (saved) this.refreshSettings();
+		return saved;
+	}
+
+	private openCustomTool(existing: CustomTool | null): void {
+		if (!this.active() || !this.lifetime) return;
+		new CustomToolModal(this.micaPlugin, existing, this.lifetime, (draft) => {
+			if (existing) {
+				return this.changeTools((settings) => {
+					if (!settings.customTools.some((tool) => tool.id === existing.id))
+						throw new Error("This button no longer exists.");
+					settings.customTools = settings.customTools.map((tool) =>
+						tool.id === existing.id ? { ...draft, id: existing.id } : tool,
+					);
 				});
 			}
-
-			const mid = root.createDiv({ cls: "mica-ribbon-mid" });
-			const midBtn = (icon: string, label: string, fn: () => void): void => {
-				const b = mid.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(b, icon);
-				b.addEventListener("click", () => {
-					fn();
-					void save().then(paint);
-				});
-			};
-			midBtn("chevron-right", "Add selected", () => {
-				if (selectedAvail) s.toolbarLayout.push(selectedAvail);
+			const base =
+				draft.name
+					.toLowerCase()
+					.replace(/[^a-z0-9]+/g, "-")
+					.replace(/(^-|-$)/g, "") || "button";
+			let id = base;
+			for (let suffix = 2; this.issuedToolIds.has(id); suffix++) id = `${base}-${suffix}`;
+			const tool = { ...draft, id, icon: draft.icon || "sparkles" };
+			this.issuedToolIds.add(id);
+			return this.changeTools((settings) => {
+				settings.customTools = [...settings.customTools, tool];
+				settings.toolbarLayout = [...settings.toolbarLayout, `custom:${id}`];
+			}).then((saved) => {
+				// A retry from the same dialog keeps the historic name-derived id.
+				if (!saved) this.issuedToolIds.delete(id);
+				return saved;
 			});
-			midBtn("chevron-left", "Remove selected", () => {
-				if (selectedCurrent >= 0) {
-					s.toolbarLayout.splice(selectedCurrent, 1);
-					selectedCurrent = -1;
-				}
-			});
-			midBtn("chevrons-right", "Add everything", () => {
-				for (const t of catalog()) if (!s.toolbarLayout.includes(t.id)) s.toolbarLayout.push(t.id);
-			});
-			midBtn("chevrons-left", "Empty the toolbar", () => {
-				s.toolbarLayout = [];
-				selectedCurrent = -1;
-			});
-			midBtn("rotate-ccw", "Reset to the default layout", () => {
-				s.toolbarLayout = [...DEFAULT_TOOLBAR_LAYOUT];
-				selectedCurrent = -1;
-			});
-
-			const cur = root.createDiv({ cls: "mica-ribbon-pane" });
-			cur.createDiv({ cls: "mica-ribbon-title", text: "Your toolbar (in order)" });
-			const curList = cur.createDiv({ cls: "mica-ribbon-list" });
-			s.toolbarLayout.forEach((id, i) => {
-				const { icon, label } = labelOf(id);
-				const row = curList.createEl("button", {
-					cls: `clickable-icon mica-ribbon-item ${selectedCurrent === i ? "is-selected" : ""}`,
-					attr: { type: "button" },
-				});
-				setIcon(row.createSpan({ cls: "mica-ribbon-ico" }), icon);
-				row.createSpan({ text: label });
-				row.addEventListener("click", () => {
-					selectedCurrent = i;
-					selectedAvail = null;
-					paint();
-				});
-				row.addEventListener("dblclick", () => {
-					s.toolbarLayout.splice(i, 1);
-					selectedCurrent = -1;
-					void save().then(paint);
-				});
-			});
-			const curBtns = cur.createDiv({ cls: "mica-ribbon-order" });
-			const orderBtn = (icon: string, label: string, fn: () => void): void => {
-				const b = curBtns.createEl("button", {
-					cls: "clickable-icon mica-ribbon-btn",
-					attr: { type: "button", "aria-label": label },
-				});
-				setIcon(b, icon);
-				b.addEventListener("click", () => {
-					fn();
-					void save().then(paint);
-				});
-			};
-			orderBtn("arrow-up", "Move up", () => {
-				const i = selectedCurrent;
-				if (i > 0) {
-					[s.toolbarLayout[i - 1], s.toolbarLayout[i]] = [s.toolbarLayout[i], s.toolbarLayout[i - 1]];
-					selectedCurrent = i - 1;
-				}
-			});
-			orderBtn("arrow-down", "Move down", () => {
-				const i = selectedCurrent;
-				if (i >= 0 && i < s.toolbarLayout.length - 1) {
-					[s.toolbarLayout[i + 1], s.toolbarLayout[i]] = [s.toolbarLayout[i], s.toolbarLayout[i + 1]];
-					selectedCurrent = i + 1;
-				}
-			});
-		};
-		paint();
+		}).open();
 	}
 
 	private customToolDefinitions(): MicaSettingDefinition[] {
-		const s = this.micaPlugin.settings;
 		const items: MicaSettingDefinition[] = [];
 		const add = (name: string, desc: string, render: (setting: Setting) => void): void => {
 			items.push({ name, desc, render });
@@ -1545,12 +1392,12 @@ export class MicaSettingTab extends PluginSettingTab {
 			(setting) => {
 				setting.addButton((b) =>
 					b.setButtonText("New custom button…").onClick(() => {
-						new CustomToolModal(this.micaPlugin, null, () => this.refreshSettings()).open();
+						this.openCustomTool(null);
 					}),
 				);
 			},
 		);
-		for (const tool of s.customTools) {
+		for (const tool of this.micaPlugin.readAcceptedSetting("customTools")) {
 			add(
 				tool.name,
 				`${tool.surface === "both" ? "Markdown + code" : tool.surface === "code" ? "Code" : "Markdown"} · ${
@@ -1563,7 +1410,7 @@ export class MicaSettingTab extends PluginSettingTab {
 								.setIcon("pencil")
 								.setTooltip("Edit")
 								.onClick(() => {
-									new CustomToolModal(this.micaPlugin, tool, () => this.refreshSettings()).open();
+									this.openCustomTool(tool);
 								}),
 						)
 						.addExtraButton((b) =>
@@ -1571,10 +1418,10 @@ export class MicaSettingTab extends PluginSettingTab {
 								.setIcon("trash-2")
 								.setTooltip("Delete")
 								.onClick(async () => {
-									s.customTools = s.customTools.filter((t) => t.id !== tool.id);
-									s.toolbarLayout = s.toolbarLayout.filter((id) => id !== `custom:${tool.id}`);
-									await commitSetting(this.micaPlugin, "customTools");
-									this.refreshSettings();
+									await this.changeTools((s) => {
+										s.customTools = s.customTools.filter((t) => t.id !== tool.id);
+										s.toolbarLayout = s.toolbarLayout.filter((id) => id !== `custom:${tool.id}`);
+									});
 								}),
 						);
 				},
@@ -1592,9 +1439,10 @@ class CustomToolModal extends Modal {
 	private surface: "markdown" | "code" | "both";
 
 	constructor(
-		private readonly plugin: MicaPlugin,
+		plugin: MicaPlugin,
 		private readonly existing: CustomTool | null,
-		private readonly onDone: () => void,
+		private readonly lifetime: AbortSignal,
+		private readonly save: (draft: Omit<CustomTool, "id">) => Promise<boolean>,
 	) {
 		super(plugin.app);
 		this.name = existing?.name ?? "";
@@ -1603,7 +1451,10 @@ class CustomToolModal extends Modal {
 		this.surface = existing?.surface ?? "markdown";
 	}
 
+	private readonly dispose = () => this.close();
+
 	onOpen(): void {
+		this.lifetime.addEventListener("abort", this.dispose, { once: true });
 		this.titleEl.setText(this.existing ? "Edit custom button" : "New custom button");
 		const { contentEl } = this;
 
@@ -1668,6 +1519,7 @@ class CustomToolModal extends Modal {
 					.setCta()
 					.setButtonText(this.existing ? "Save" : "Create")
 					.onClick(async () => {
+						if (this.lifetime.aborted) return;
 						const name = this.name.trim();
 						if (!name) {
 							new Notice("Give the custom button a name.");
@@ -1681,40 +1533,30 @@ class CustomToolModal extends Modal {
 							new Notice(`“${this.icon}” is not an available Lucide icon in this Obsidian version.`);
 							return;
 						}
-						const s = this.plugin.settings;
-						if (this.existing) {
-							this.existing.name = name;
-							this.existing.icon = this.icon;
-							this.existing.template = this.template;
-							this.existing.surface = this.surface;
-						} else {
-							const base =
-								name
-									.toLowerCase()
-									.replace(/[^a-z0-9]+/g, "-")
-									.replace(/(^-|-$)/g, "") || "button";
-							const ids = new Set(s.customTools.map((tool) => tool.id));
-							let id = base;
-							for (let suffix = 2; ids.has(id); suffix++) id = `${base}-${suffix}`;
-							s.customTools.push({
-								id,
+						b.setDisabled(true);
+						try {
+							const saved = await this.save({
 								name,
-								icon: this.icon || "sparkles",
+								icon: this.icon,
 								template: this.template,
 								surface: this.surface,
 							});
-							s.toolbarLayout.push(`custom:${id}`);
+							if (saved && !this.lifetime.aborted) this.close();
+						} finally {
+							if (!this.lifetime.aborted && b.buttonEl.isConnected) b.setDisabled(false);
 						}
-						await commitSetting(this.plugin, "customTools");
-						this.close();
-						this.onDone();
 					}),
 			);
 	}
 
 	onClose(): void {
+		this.lifetime.removeEventListener("abort", this.dispose);
 		this.contentEl.empty();
 	}
+}
+
+function actionRows<T extends string>(ids: readonly T[]): ActionRow<T>[] {
+	return ids.map((id) => ({ id, key: id }));
 }
 
 function contrastRatio(background: string, foreground: string): number | null {

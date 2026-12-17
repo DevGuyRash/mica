@@ -1,4 +1,5 @@
 import { browser, expect } from "@wdio/globals";
+import type { Menu } from "obsidian";
 import { clickLatestMenuItem as clickMenuItem, seedAndOpenNote } from "../helpers";
 
 async function seedAndOpen(path: string, content: string): Promise<void> {
@@ -329,69 +330,198 @@ describe("structured sections", function () {
 		});
 	});
 
-	it("combines after dwell with a themeable full-target indicator and can uncombine", async function () {
+	it("dismisses each direct Combine menu on the first Escape without editing the note", async function () {
 		await seedAndOpen(
-			"CombineSections.md",
-			"Intro.\n\n```mica id=combine-sections\nAlpha paragraph\n\nBeta paragraph\n```\n",
+			"CombineMenu.md",
+			'---\nmica-id: "0191cf31-70e6-7d2e-9b4e-d1992bbca4fb"\n---\n\n' +
+				"Intro.\n\n```mica id=combine-menu\nAlpha paragraph\n\nBeta paragraph\n```\n",
 		);
+		const regions = '.mica-lp[data-mica-block-id="combine-menu"] .mica-region';
+		const groups = regions + ' [data-mica-action="combine"]';
 		await browser.waitUntil(
-			() => browser.executeObsidian(() => document.querySelectorAll(".mica-lp .mica-region").length >= 2),
-			{ timeout: 8000, timeoutMsg: "the compatible regions never rendered" },
+			() => browser.executeObsidian((_, selector) => document.querySelectorAll(selector).length === 2, regions),
+			{ timeout: 8000, timeoutMsg: "the two Combine regions never rendered" },
 		);
-		// One grouped control rather than a direction pair: the button names the
-		// group and opens the options, so nothing performs a direction silently.
-		// A dismissed menu animates out and stays mounted meanwhile, so read only
-		// the newest *visible* one — and wait for the previous to actually leave
-		// before opening the next, rather than assuming Escape was instant.
-		const visibleMenuItems = (): Promise<string[]> =>
-			browser.executeObsidian(() => {
-				const menu = Array.from(document.querySelectorAll<HTMLElement>("body > .menu"))
-					.filter((element) => element.isConnected && element.getClientRects().length > 0)
-					.at(-1);
-				return Array.from(menu?.querySelectorAll<HTMLElement>(".menu-item-title") ?? []).map(
-					(element) => element.textContent?.trim() ?? "",
-				);
-			});
-		const closeAnyMenu = async (): Promise<void> => {
-			await browser.keys(["Escape"]);
-			await browser.waitUntil(async () => (await visibleMenuItems()).length === 0, {
-				timeout: 8000,
-				timeoutMsg: "a menu stayed on screen after Escape",
-			});
-		};
-		const openCombineOptions = async (regionIndex: number): Promise<string[]> => {
-			const control = await browser.executeObsidian((_, index) => {
-				const region = document.querySelectorAll<HTMLElement>(".mica-lp .mica-region")[index];
-				const button = region?.querySelector<HTMLButtonElement>('[data-mica-action="combine"]');
-				button?.click();
-				return {
-					label: button?.getAttribute("aria-label") ?? "",
-					popup: button?.getAttribute("aria-haspopup") ?? "",
-					icon: button?.querySelector("svg")?.innerHTML ?? "",
+		// Exercise the direct strip even when the mobile profile would pack
+		// Combine into the ellipsis. Leave the separate dwell fixture at native width.
+		await browser.executeObsidian((_, selector) => {
+			for (const region of document.querySelectorAll<HTMLElement>(selector)) region.style.minWidth = "440px";
+		}, regions);
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian((_, selector) => {
+					const buttons = document.querySelectorAll<HTMLButtonElement>(selector);
+					return (
+						buttons.length === 2 && Array.from(buttons).every((button) => button.getClientRects().length)
+					);
+				}, groups),
+			{ timeout: 8000, timeoutMsg: "both direct Combine controls must be available" },
+		);
+		const before = await documentSource();
+		type DeferredHostMenu = { resume?: () => void; menu?: Menu; dispose(): void };
+		type MenuProbeWindow = Window & { micaDeferredCombineLoad?: DeferredHostMenu };
+		await browser.executeObsidian(({ obsidian }, selector) => {
+			const proto = obsidian.Menu.prototype;
+			const show = proto.showAtPosition;
+			const owner = window as MenuProbeWindow;
+			const deferred: DeferredHostMenu = {
+				dispose() {
+					proto.showAtPosition = show;
+					deferred.menu?.hide();
+					delete owner.micaDeferredCombineLoad;
+				},
+			};
+			owner.micaDeferredCombineLoad = deferred;
+			proto.showAtPosition = function (this: Menu, ...args: Parameters<Menu["showAtPosition"]>): Menu {
+				if (deferred.menu || document.activeElement !== document.querySelector(selector)) {
+					return show.apply(this, args);
+				}
+				deferred.menu = this;
+				const load = this.load;
+				const ownLoad = Object.getOwnPropertyDescriptor(this, "load");
+				// Capture the original callback that Obsidian actually schedules,
+				// without changing how this Menu opens, hides or handles input.
+				this.load = () => {
+					deferred.resume = () => load.call(this);
 				};
-			}, regionIndex);
+				try {
+					return show.apply(this, args);
+				} finally {
+					if (ownLoad) Object.defineProperty(this, "load", ownLoad);
+					else Reflect.deleteProperty(this, "load");
+				}
+			};
+		}, groups);
+		const checkCombineOptions = async (index: number, expected: string): Promise<void> => {
+			const control = await browser.executeObsidian(
+				(_, selector, position) => {
+					const button = document.querySelectorAll<HTMLButtonElement>(selector)[position];
+					button.focus();
+					return {
+						focused: document.activeElement === button,
+						label: button.getAttribute("aria-label"),
+						popup: button.getAttribute("aria-haspopup"),
+						icon: button.querySelector("svg")?.innerHTML ?? "",
+					};
+				},
+				groups,
+				index,
+			);
+			expect(control.focused).toBe(true);
 			expect(control.label).toBe("Combine");
 			expect(control.popup).toBe("menu");
 			expect(control.icon.length).toBeGreaterThan(0);
-			return browser.waitUntil(
-				async () => {
-					const items = await visibleMenuItems();
-					return items.some((item) => item.startsWith("With the ")) ? items : false;
-				},
-				{ timeout: 8000, timeoutMsg: "the grouped combine control did not open its options" },
+			// Sample the actual options once between real keys. Waiting for a
+			// selection or sending a second Escape would miss the opening race.
+			await browser.keys("Enter");
+			const options = await browser.executeObsidian((_, selector) => {
+				if (!document.querySelector(selector + '[aria-expanded="true"]')) return [];
+				const menus = document.querySelectorAll<HTMLElement>("body > .menu");
+				if (menus.length !== 1 || !menus[0].getClientRects().length) return [];
+				return Array.from(menus[0].querySelectorAll(".menu-item-title"), (item) => item.textContent?.trim());
+			}, groups);
+			if (index === 0) {
+				await browser.waitUntil(
+					() =>
+						browser.executeObsidian(() =>
+							Boolean((window as MenuProbeWindow).micaDeferredCombineLoad?.resume),
+						),
+					{ timeoutMsg: "Obsidian did not schedule the original menu lifecycle callback" },
+				);
+			}
+			await browser.keys("Escape");
+			expect(options).toEqual([expected]);
+			await browser.waitUntil(
+				() =>
+					browser.executeObsidian(
+						(_, selector, position) => {
+							const button = document.querySelectorAll<HTMLButtonElement>(selector)[position];
+							return (
+								!document.querySelector("body > .menu") &&
+								document.activeElement === button &&
+								button.getAttribute("aria-expanded") === "false"
+							);
+						},
+						groups,
+						index,
+					),
+				{ timeout: 8000, timeoutMsg: "one Escape did not dismiss Combine and return focus to its button" },
 			);
 		};
 		// Both sections are prose, so neither direction warns about dissolving
 		// anything — and each direction is one item, not a plain/as-Markdown pair
 		// whose results were byte-identical. The first region has nothing above
 		// it, which is how the neighbour index proves it is not guessing.
-		expect(await openCombineOptions(0)).toEqual(["With the section below"]);
-		await closeAnyMenu();
-		expect(await openCombineOptions(1)).toEqual(["With the section above"]);
-		await closeAnyMenu();
+		try {
+			await checkCombineOptions(0, "With the section below");
+			// The first Escape closed the visible menu while the real host load
+			// was pending. It must not revive a key scope that steals the next Enter.
+			await browser.executeObsidian(() => {
+				const held = (window as MenuProbeWindow).micaDeferredCombineLoad;
+				if (!held?.resume) throw new Error("the original menu load is not held");
+				held.resume();
+				held.resume = undefined;
+			});
+			await checkCombineOptions(1, "With the section above");
+		} finally {
+			await browser.executeObsidian(() => (window as MenuProbeWindow).micaDeferredCombineLoad?.dispose());
+		}
 
-		const feedback = await browser.executeObsidian(async () => {
-			const regions = Array.from(document.querySelectorAll<HTMLElement>(".mica-lp .mica-region"));
+		// The second trigger still has focus. Reopen, then narrow its row so
+		// Combine is packed into the ellipsis while its native menu is open.
+		await browser.keys("Enter");
+		const overflow = regions + ' [data-mica-responsive-role="overflow"][data-mica-overflow-actions~="combine"]';
+		const narrowed = await browser.executeObsidian((_, selector) => {
+			const open = document.querySelector(selector + '[aria-expanded="true"]');
+			const row = open?.closest<HTMLElement>(".mica-region");
+			if (!row) return false;
+			row.style.minWidth = "0";
+			row.style.width = "112px";
+			return true;
+		}, groups);
+		expect(narrowed).toBe(true);
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					(_, direct, more) => {
+						const open = document.querySelector(direct + '[aria-expanded="true"]');
+						const ellipsis = open?.parentElement?.querySelector(more);
+						return !!open && !open.getClientRects().length && !!ellipsis?.getClientRects().length;
+					},
+					groups,
+					overflow,
+				),
+			{ timeout: 8000, timeoutMsg: "the open Combine action did not move into its overflow menu" },
+		);
+		await browser.keys("Escape");
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					(_, selector) =>
+						!document.querySelector("body > .menu") && !!document.activeElement?.matches(selector),
+					overflow,
+				),
+			{ timeout: 8000, timeoutMsg: "Escape should return focus to the control that now offers Combine" },
+		);
+		expect(await documentSource()).toBe(before);
+	});
+
+	it("combines after dwell with a themeable full-target indicator and can uncombine", async function () {
+		await seedAndOpen(
+			"CombineSections.md",
+			"Intro.\n\n```mica id=combine-sections\nAlpha paragraph\n\nBeta paragraph\n```\n",
+		);
+		const block = '.mica-lp[data-mica-block-id="combine-sections"]';
+		await browser.waitUntil(
+			() =>
+				browser.executeObsidian(
+					(_, root) => document.querySelectorAll(root + " .mica-region").length === 2,
+					block,
+				),
+			{ timeout: 8000, timeoutMsg: "the compatible regions never rendered" },
+		);
+		const feedback = await browser.executeObsidian(async (_, root) => {
+			const regions = Array.from(document.querySelectorAll<HTMLElement>(root + " .mica-region"));
 			const source = regions.find((region) => region.textContent?.includes("Alpha"));
 			const target = regions.find((region) => region.textContent?.includes("Beta"));
 			const grip = source?.querySelector(".mica-region-grip") as HTMLElement | null;
@@ -410,10 +540,11 @@ describe("structured sections", function () {
 			});
 			grip.dispatchEvent(new PointerEvent("pointerdown", event(sourceRect.right - 8, sourceRect.top + 8)));
 			window.dispatchEvent(new PointerEvent("pointermove", event(sourceRect.right + 20, sourceRect.bottom + 20)));
-			await new Promise((resolve) => window.setTimeout(resolve, 30));
 			window.dispatchEvent(new PointerEvent("pointermove", event(x, y)));
-			await new Promise((resolve) => window.setTimeout(resolve, 760));
-			const indicator = document.querySelector(".mica-drop-indicator") as HTMLElement | null;
+			const deadline = performance.now() + 8000;
+			while (!target.hasClass("mica-combine-ready") && performance.now() < deadline)
+				await new Promise<number>((resolve) => window.requestAnimationFrame(resolve));
+			const indicator = document.querySelector<HTMLElement>("body > .mica-drop-indicator");
 			const indicatorRect = indicator?.getBoundingClientRect();
 			const freshTarget = target.getBoundingClientRect();
 			const result = {
@@ -426,9 +557,9 @@ describe("structured sections", function () {
 				plus: indicator ? getComputedStyle(indicator, "::after").content : "",
 				themed: Boolean(getComputedStyle(document.body).getPropertyValue("--mica-combine-color").trim()),
 			};
-			window.dispatchEvent(new PointerEvent("pointerup", event(x, y)));
+			window.dispatchEvent(new PointerEvent(result.ready ? "pointerup" : "pointercancel", event(x, y)));
 			return result;
-		});
+		}, block);
 		expect(feedback.ready).toBe(true);
 		expect(feedback.sameBox).toBe(true);
 		expect(feedback.plus).toContain("+");
@@ -441,12 +572,16 @@ describe("structured sections", function () {
 			{ timeout: 8000, timeoutMsg: "the compatible sections did not combine in document order" },
 		);
 		await browser.waitUntil(
-			() => browser.executeObsidian(() => Boolean(document.querySelector(".mica-lp .mica-logical-section"))),
+			() =>
+				browser.executeObsidian(
+					(_, root) => Boolean(document.querySelector(root + " .mica-logical-section")),
+					block,
+				),
 			{ timeout: 8000, timeoutMsg: "the logical section did not render as one region" },
 		);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-lp .mica-logical-section .mica-entity-menu") as HTMLElement).click();
-		});
+		await browser.executeObsidian((_, root) => {
+			(document.querySelector(root + " .mica-logical-section .mica-entity-menu") as HTMLElement).click();
+		}, block);
 		await clickLatestMenuItem("Uncombine section");
 		await browser.waitUntil(async () => !(await documentSource()).includes(":::section"), {
 			timeout: 8000,

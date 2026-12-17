@@ -2,6 +2,13 @@ import { browser } from "@wdio/globals";
 import { Key } from "webdriverio";
 import { clickLatestMenuItem as clickMenuItem, seedAndOpenNote as seedAndOpen } from "../helpers";
 
+type PointerProbe = {
+	listeners: Set<EventListenerOrEventListenerObject>;
+	originalAdd: typeof document.addEventListener;
+	originalRemove: typeof document.removeEventListener;
+};
+type PointerProbeGlobal = typeof globalThis & { __micaPointerProbe?: PointerProbe };
+
 /** Round-5 features that MUTATE the document: column resize + wrap toggle. */
 
 async function docContains(_pred: string): Promise<string> {
@@ -460,107 +467,167 @@ describe("structured callout editor", function () {
 	});
 
 	it("releases the callout type-picker listener when a previewed lightbox closes", async function () {
-		await seedAndOpen(
-			"CalloutPickerLifecycle.md",
-			"```mica id=cpl-1\ntab: Main\n> [!note] Lifecycle\n> Body\n```\n",
-		);
+		const note = "CalloutPickerLifecycle.md";
+		const source = "```mica id=cpl-1\ntab: Main\n> [!note] Lifecycle\n> Body\n```\n";
+		await seedAndOpen(note, source);
 		await browser.waitUntil(
 			() => browser.executeObsidian(() => Boolean(document.querySelector(".mica-lp .mica-region"))),
 			{ timeout: 8000, timeoutMsg: "callout never rendered" },
 		);
-		await browser.executeObsidian(() => {
-			const region = Array.from(document.querySelectorAll(".mica-lp .mica-region")).find((candidate) =>
-				candidate.textContent?.includes("Lifecycle"),
-			) as HTMLElement;
-			(region.querySelector('[data-mica-actions~="fields"]') as HTMLElement).click();
+		const lightbox = browser.$(".mica-lightbox");
+		await lightbox.waitForExist({
+			reverse: true,
+			timeout: 3000,
+			timeoutMsg: "a prior fixture left a lightbox open",
 		});
-		await clickLatestMenuItem("Edit callout fields…");
-		await browser.waitUntil(
-			() => browser.executeObsidian(() => Boolean(document.querySelector(".mica-lightbox .mica-coedit-type"))),
-			{ timeout: 8000, timeoutMsg: "callout editor never opened" },
-		);
-
-		const previewDirect = await browser.executeObsidian(() => {
-			const direct = Array.from(
-				document.querySelectorAll<HTMLButtonElement>(
-					'.mica-lightbox-toolbar button[aria-label="Live preview"]',
-				),
-			).find((button) => !button.hasClass("mica-editor-menu") && getComputedStyle(button).display !== "none");
-			if (direct) {
-				direct.click();
-				return true;
-			}
-			(document.querySelector(".mica-lightbox .mica-editor-menu") as HTMLButtonElement).click();
-			return false;
-		});
-		if (!previewDirect) await clickLatestMenuItem("Live preview");
-		const opened = await browser.executeObsidian(() => {
-			const modal = document.querySelector(".mica-lightbox") as HTMLElement;
-			const listeners = new Set<EventListenerOrEventListenerObject>();
-			const originalAdd = document.addEventListener;
-			const originalRemove = document.removeEventListener;
-			type PointerProbe = {
-				listeners: Set<EventListenerOrEventListenerObject>;
-				originalAdd: typeof document.addEventListener;
-				originalRemove: typeof document.removeEventListener;
-			};
-			const globals = globalThis as typeof globalThis & { __micaPointerProbe?: PointerProbe };
-			globals.__micaPointerProbe = { listeners, originalAdd, originalRemove };
-			document.addEventListener = function (
-				type: string,
-				listener: EventListenerOrEventListenerObject,
-				options?: boolean | AddEventListenerOptions,
-			): void {
-				if (type === "pointerdown") listeners.add(listener);
-				originalAdd.call(document, type, listener, options);
-			} as typeof document.addEventListener;
-			document.removeEventListener = function (
-				type: string,
-				listener: EventListenerOrEventListenerObject,
-				options?: boolean | EventListenerOptions,
-			): void {
-				if (type === "pointerdown") listeners.delete(listener);
-				originalRemove.call(document, type, listener, options);
-			} as typeof document.removeEventListener;
-
-			(modal.querySelector(".mica-coedit-type") as HTMLButtonElement).click();
-			return Boolean(modal.querySelector(".mica-coedit-typepop"));
-		});
-		expect(opened).toBe(true);
+		const problems: Array<{ phase: string; error: unknown }> = [];
 		try {
-			await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".notice")), {
-				timeout: 8000,
-				timeoutMsg: "an Obsidian notice kept covering the modal close button",
+			await browser.executeObsidian(() => {
+				const region = Array.from(document.querySelectorAll(".mica-lp .mica-region")).find((candidate) =>
+					candidate.textContent?.includes("Lifecycle"),
+				) as HTMLElement;
+				(region.querySelector('[data-mica-actions~="fields"]') as HTMLElement).click();
 			});
-			await browser.$(".mica-lightbox .modal-close-button").click();
+			await clickLatestMenuItem("Edit callout fields…");
+			await browser.waitUntil(
+				() =>
+					browser.executeObsidian(() => Boolean(document.querySelector(".mica-lightbox .mica-coedit-type"))),
+				{ timeout: 8000, timeoutMsg: "callout editor never opened" },
+			);
+
+			const previewDirect = await browser.executeObsidian(() => {
+				const direct = Array.from(
+					document.querySelectorAll<HTMLButtonElement>(
+						'.mica-lightbox-toolbar button[aria-label="Live preview"]',
+					),
+				).find((button) => !button.hasClass("mica-editor-menu") && getComputedStyle(button).display !== "none");
+				if (direct) {
+					direct.click();
+					return true;
+				}
+				(document.querySelector(".mica-lightbox .mica-editor-menu") as HTMLButtonElement).click();
+				return false;
+			});
+			if (!previewDirect) await clickLatestMenuItem("Live preview");
+			await browser.executeObsidian(() => {
+				const listeners = new Set<EventListenerOrEventListenerObject>();
+				const originalAdd = document.addEventListener;
+				const originalRemove = document.removeEventListener;
+				const globals = globalThis as PointerProbeGlobal;
+				globals.__micaPointerProbe = { listeners, originalAdd, originalRemove };
+				document.addEventListener = function (
+					type: string,
+					listener: EventListenerOrEventListenerObject,
+					options?: boolean | AddEventListenerOptions,
+				): void {
+					if (type === "pointerdown") listeners.add(listener);
+					originalAdd.call(document, type, listener, options);
+				} as typeof document.addEventListener;
+				document.removeEventListener = function (
+					type: string,
+					listener: EventListenerOrEventListenerObject,
+					options?: boolean | EventListenerOptions,
+				): void {
+					if (type === "pointerdown") listeners.delete(listener);
+					originalRemove.call(document, type, listener, options);
+				} as typeof document.removeEventListener;
+			});
+			const pointerListeners = () =>
+				browser.executeObsidian(
+					() => (globalThis as PointerProbeGlobal).__micaPointerProbe?.listeners.size ?? -1,
+				);
+			const preview = lightbox.$(".mica-lightbox-split.is-split .mica-lightbox-preview .callout");
+			await preview.waitForDisplayed({ timeout: 8000, timeoutMsg: "the callout preview did not render" });
+			const type = lightbox.$(".mica-coedit-type");
+			// The host theme animates the modal's height and moves the control
+			// under the title before it becomes a reliable pointer target.
+			await type.waitForStable({ timeout: 8000, timeoutMsg: "the callout type control did not settle" });
+			await type.waitForClickable({ timeout: 8000, timeoutMsg: "the callout type control cannot be reached" });
+			await type.click();
+			const picker = lightbox.$(".mica-coedit-typepop");
+			await picker.waitForDisplayed();
+			// A pointer click outside the picker (or Escape) would clean it up
+			// before the editor closes. Activate the visible Save action by keyboard
+			// while the picker still owns its listener to exercise editor teardown.
+			const save = browser.$(".mica-lightbox .mica-lightbox-footer").$("button=Save");
+			await save.waitForDisplayed();
+			await browser.execute(() => {
+				const save = Array.from(
+					document.querySelectorAll<HTMLButtonElement>(".mica-lightbox-footer button"),
+				).find((button) => button.textContent?.trim() === "Save");
+				if (!save) throw new Error("the callout editor has no Save action");
+				save.focus();
+			});
+			expect(await save.isFocused()).toBe(true);
+			expect(await picker.isDisplayed()).toBe(true);
+			expect(await pointerListeners()).toBeGreaterThan(0);
+			await browser.keys([Key.Enter]);
 			await browser.waitUntil(() => browser.executeObsidian(() => !document.querySelector(".mica-lightbox")), {
 				timeout: 8000,
 				timeoutMsg: "callout editor did not close",
 			});
-			const remainingPointerListeners = await browser.executeObsidian(() => {
-				type PointerProbe = {
-					listeners: Set<EventListenerOrEventListenerObject>;
-					originalAdd: typeof document.addEventListener;
-					originalRemove: typeof document.removeEventListener;
-				};
-				const globals = globalThis as typeof globalThis & { __micaPointerProbe?: PointerProbe };
-				return globals.__micaPointerProbe?.listeners.size ?? -1;
-			});
-			expect(remainingPointerListeners).toBe(0);
+			expect(await pointerListeners()).toBe(0);
+			const saved = await browser.executeObsidian(async ({ app, obsidian }, path) => {
+				const file = app.vault.getAbstractFileByPath(path);
+				if (!(file instanceof obsidian.TFile)) throw new Error("missing callout fixture");
+				return app.vault.read(file);
+			}, note);
+			expect(saved).toBe(source);
+		} catch (error) {
+			problems.push({ phase: "Callout picker test failed", error });
+			// Do not leave a failed case's modal blocking the next fixture.
+			// A real pointer press on Cancel also dismisses any open type picker.
+			try {
+				if (await lightbox.isExisting()) {
+					const ownsFixture = await browser.executeObsidian(
+						({ app, obsidian }, path) =>
+							app.workspace.getActiveViewOfType(obsidian.MarkdownView)?.file?.path === path,
+						note,
+					);
+					if (!ownsFixture) throw new Error("the open lightbox does not belong to this callout fixture");
+					const footer = lightbox.$(".mica-lightbox-footer");
+					const discardIsArmed = () =>
+						browser.executeObsidian(() =>
+							Array.from(document.querySelectorAll(".mica-lightbox .mica-lightbox-footer button")).some(
+								(button) => button.textContent?.trim() === "Discard changes?",
+							),
+						);
+					if (!(await discardIsArmed())) {
+						const cancel = footer.$("button=Cancel");
+						await cancel.waitForStable({ timeout: 3000 });
+						await cancel.click();
+					}
+					if (await discardIsArmed()) {
+						const discard = footer.$("button=Discard changes?");
+						await discard.waitForStable({ timeout: 3000 });
+						await discard.click();
+					}
+					await lightbox.waitForExist({ reverse: true, timeout: 3000 });
+				}
+			} catch (error) {
+				problems.push({ phase: "Fixture dismissal failed", error });
+			}
 		} finally {
-			await browser.executeObsidian(() => {
-				type PointerProbe = {
-					listeners: Set<EventListenerOrEventListenerObject>;
-					originalAdd: typeof document.addEventListener;
-					originalRemove: typeof document.removeEventListener;
-				};
-				const globals = globalThis as typeof globalThis & { __micaPointerProbe?: PointerProbe };
-				const probe = globals.__micaPointerProbe;
-				if (!probe) return;
-				document.addEventListener = probe.originalAdd;
-				document.removeEventListener = probe.originalRemove;
-				delete globals.__micaPointerProbe;
-			});
+			try {
+				await browser.executeObsidian(() => {
+					const globals = globalThis as PointerProbeGlobal;
+					const probe = globals.__micaPointerProbe;
+					if (!probe) return;
+					document.addEventListener = probe.originalAdd;
+					document.removeEventListener = probe.originalRemove;
+					delete globals.__micaPointerProbe;
+				});
+			} catch (error) {
+				problems.push({ phase: "Pointer-probe restoration failed", error });
+			}
+		}
+		const [first] = problems;
+		if (first && problems.length === 1) throw first.error;
+		if (first) {
+			throw new AggregateError(
+				problems.map(({ error }) => error),
+				problems.map(({ phase, error }) => `${phase}: ${String(error)}`).join("\n"),
+			);
 		}
 	});
 
