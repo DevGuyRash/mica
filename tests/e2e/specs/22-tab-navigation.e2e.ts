@@ -1,5 +1,6 @@
-import { $, browser, expect } from "@wdio/globals";
-import { seedAndOpenNote, type NoteViewMode } from "../helpers";
+import { $, $$, browser, expect } from "@wdio/globals";
+import { Key } from "webdriverio";
+import { captureClipboardWrites, clickLatestMenuItem, seedAndOpenNote, type NoteViewMode } from "../helpers";
 
 const root = '[data-fixture="tab-navigation"]';
 const picker = ".mica-tab-picker";
@@ -111,13 +112,160 @@ async function showIndex() {
 	await $(toggle).click();
 	await browser.waitUntil(async () => (await $(nav).getAttribute("aria-orientation")) === "vertical");
 }
+async function showClippedIndex() {
+	await showIndex();
+	// This fixture needs room for an actual hit outside the rail. The shipped
+	// layout fills the pane instead of ending above the visible drop boundary.
+	await browser.executeObsidian((_, selector) => {
+		const rail = document.querySelector<HTMLElement>(selector)?.closest<HTMLElement>(".mica-tab-nav-outer");
+		if (!rail) throw new Error("Missing side index for the clipped-drop fixture");
+		rail.style.maxBlockSize = "400px";
+	}, nav);
+}
 async function centerList() {
 	await browser.executeObsidian((_, selector) => {
 		document.querySelector(selector)!.scrollIntoView({ block: "center" });
 	}, nav);
 }
 
+function visibleTabMenuTitles(): Promise<string[]> {
+	return browser.executeObsidian(() => {
+		const menu = Array.from(document.querySelectorAll<HTMLElement>("body > .menu"))
+			.filter(
+				(element) => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden",
+			)
+			.at(-1);
+		return Array.from(menu?.querySelectorAll(".menu-item-title") ?? [], (item) => item.textContent?.trim() ?? "");
+	});
+}
+
+async function tabMenuTitles(copyLabel: string): Promise<string[]> {
+	await browser.waitUntil(async () => (await visibleTabMenuTitles()).includes(copyLabel), {
+		timeoutMsg: "The current native menu never exposed " + copyLabel,
+	});
+	return visibleTabMenuTitles();
+}
+
+async function dismissTabMenu(copyLabel: string): Promise<void> {
+	await browser.keys(Key.Escape);
+	await browser.waitUntil(async () => !(await visibleTabMenuTitles()).includes(copyLabel), {
+		timeoutMsg: "Escape did not dismiss the tab actions",
+	});
+}
+
 describe("Mica tab navigation", function () {
+	for (const mode of ["preview", "live"] as const) {
+		it("opens the same per-tab actions through right-click, dots and keyboard in " + mode, async function () {
+			const file = "Tab context actions " + mode + ".md";
+			await seedAndOpenNote(file, deck("tab-context-" + mode, 3), { mode, overwriteExisting: true });
+			await mount(file, mode, 3, 620);
+			const tab = $(nav + ' [role="tab"][data-position="2"]');
+			const dots = $(nav + ' .mica-tab-chip[data-mica-idx="1"] button[aria-label="Tab actions"]');
+			const copyLabel = "Copy tab “Asset families” contents";
+			await tab.moveTo();
+			await dots.click();
+			const expected = await tabMenuTitles(copyLabel);
+			expect(expected.includes("Rename")).toBe(mode === "live");
+			await dismissTabMenu(copyLabel);
+
+			await tab.click({ button: "right" });
+			expect(await tabMenuTitles(copyLabel)).toEqual(expected);
+			expect(await tab.getAttribute("aria-selected")).toBe("false");
+			await dismissTabMenu(copyLabel);
+
+			await tab.click();
+			await browser.execute(
+				(button) => {
+					button.focus({ preventScroll: true });
+					button.addEventListener("keydown", function recordTabShortcut(event: KeyboardEvent) {
+						if (event.key !== "F10" || !event.shiftKey) return;
+						button.dataset.fixtureTabShortcut = String(event.isTrusted && event.defaultPrevented);
+						button.removeEventListener("keydown", recordTabShortcut);
+					});
+				},
+				await tab.getElement(),
+			);
+			expect(await tab.isFocused()).toBe(true);
+			await browser.keys([Key.Shift, Key.F10]);
+			expect(await tab.getAttribute("data-fixture-tab-shortcut")).toBe("true");
+			expect(await tabMenuTitles(copyLabel)).toEqual(expected);
+			await dismissTabMenu(copyLabel);
+		});
+
+		it("copies the current tab from the group actions without changing the note in " + mode, async function () {
+			const file = "Tab copy scopes " + mode + ".md";
+			const source = [
+				"Outside the block.",
+				"",
+				"```mica id=tab-copy-" + mode,
+				"Top-level context.",
+				"",
+				":::tabs Copy scopes",
+				":::tab Start",
+				"First **payload**.",
+				":::",
+				":::tab Destination",
+				"Second \`payload\`.",
+				"  Keep authored spacing.",
+				":::",
+				":::",
+				"```",
+				"",
+			].join("\n");
+			await seedAndOpenNote(file, source, { mode, overwriteExisting: true });
+			await mount(file, mode, 2, 620);
+			const group = root + " .mica-tab-nav-sticky";
+			const chooserLabel = "Copy tab or tab group…";
+			const chooser = $(group + ' button[data-mica-action="copy-tabs"]');
+			const overflow = $(group + ' button[data-mica-overflow-actions~="copy-tabs"]');
+			const showCopyChoices = async (withKeyboard = false): Promise<void> => {
+				await $(group).moveTo();
+				const isDirect = await chooser.isDisplayed();
+				const trigger = isDirect ? chooser : overflow;
+				if (withKeyboard) {
+					await browser.execute((button) => button.focus(), await trigger.getElement());
+					expect(await trigger.isFocused()).toBe(true);
+					await browser.keys(Key.Enter);
+				} else await trigger.click();
+				if (!isDirect) await clickLatestMenuItem(chooserLabel);
+			};
+			const head = root + " .mica-head";
+			const copyExisting = async (selector: string, id: string, label: string) => {
+				const direct = $(selector + ' button[data-mica-action="' + id + '"]');
+				await $(selector).moveTo();
+				if (await direct.isDisplayed()) {
+					await browser.execute((button) => button.focus(), await direct.getElement());
+					await browser.keys(Key.Enter);
+				} else {
+					await $(selector + ' button[data-mica-overflow-actions~="' + id + '"]').click();
+					await clickLatestMenuItem(label);
+				}
+			};
+			const copied = await captureClipboardWrites(async () => {
+				await showCopyChoices();
+				await clickLatestMenuItem("Copy tab “Start” contents");
+				await $(nav + ' [role="tab"][data-position="2"]').click();
+				await showCopyChoices(true);
+				await clickLatestMenuItem("Copy tab “Destination” contents");
+				await showCopyChoices();
+				await clickLatestMenuItem("Copy tab group contents");
+				await copyExisting(head, "copy-block", "Copy block contents");
+			});
+			const [start, destination, groupCopy, blockCopy] = copied;
+			expect(copied).toHaveLength(4);
+			expect(start).toBe("First **payload**.\n");
+			expect(destination).toBe("Second `payload`.\n  Keep authored spacing.\n");
+			expect(groupCopy).toBe(start + destination);
+			expect(blockCopy).toBe("Top-level context.\n\n" + groupCopy);
+			for (const button of await $$(root + ' button[data-mica-action="copy-tab"]')) {
+				expect(await button.isDisplayed()).toBe(false);
+			}
+			expect(await $(nav + ' [role="tab"][aria-selected="true"]').getText()).toBe("Destination");
+			expect(await browser.executeObsidian(({ app }, filePath) => app.vault.adapter.read(filePath), file)).toBe(
+				source,
+			);
+		});
+	}
 	for (const mode of ["preview", "live"] as const) {
 		it("reaches a late duplicate by title and position in " + mode, async function () {
 			const file = "TabDeck-" + mode + ".md";
@@ -543,7 +691,7 @@ describe("Mica tab navigation", function () {
 				const original = deck("edge-" + axis, 32);
 				await seedAndOpenNote(file, original, { mode: "live", overwriteExisting: true });
 				await mount(file, "live", 32, 750);
-				if (side) await showIndex();
+				if (side) await showClippedIndex();
 				if (rtl)
 					await browser.executeObsidian((_, q) => {
 						document.querySelector<HTMLElement>(q)!.dir = "rtl";
@@ -783,7 +931,7 @@ describe("Mica tab navigation", function () {
 			const path = "Clipped spring targets.md";
 			await seedAndOpenNote(path, deck("spring-target", 32), { mode: "live", overwriteExisting: true });
 			await mount(path, "live", 32, 750);
-			if (wide) await showIndex();
+			if (wide) await showClippedIndex();
 			await centerList();
 			// A clipped chip still has a DOM rectangle. Hold over that rectangle
 			// outside the rail, then over a visibly hit-testable chip in the rail.

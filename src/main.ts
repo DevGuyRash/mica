@@ -104,6 +104,14 @@ export default class MicaPlugin extends Plugin {
 		this.settings = structuredClone(Object.assign({}, DEFAULT_SETTINGS, settings));
 		// A null legacy catalog is an empty one for both the writer and native Settings indexing.
 		this.settings.customTools ??= [];
+		const dockActionLayout = normalizeDockActionLayout(
+			this.settings.dockActionLayout,
+			settings?.dockActionLayoutDefaultEpoch === undefined,
+		);
+		const dockConfigChanged = JSON.stringify(dockActionLayout) !== JSON.stringify(this.settings.dockActionLayout);
+		// Storage initialization can save preferences. Its first write must
+		// already pair the normalized layout with the new default epoch.
+		this.settings.dockActionLayout = dockActionLayout;
 		let preferencesLive = false;
 		this.preferences = new SettingsPersistence(
 			this.app.vault,
@@ -123,13 +131,10 @@ export default class MicaPlugin extends Plugin {
 		guard();
 		const customConfig = normalizeCustomToolConfig(this.settings.customTools, this.settings.toolbarLayout);
 		const sectionActionConfig = normalizeHiddenSectionActions(this.settings.hiddenSectionActions);
-		const dockActionLayout = normalizeDockActionLayout(this.settings.dockActionLayout);
-		const dockConfigChanged = JSON.stringify(dockActionLayout) !== JSON.stringify(this.settings.dockActionLayout);
 		this.settings.customTools = customConfig.customTools;
 		// An unchanged layout already shares separator identities with the writer.
 		if (customConfig.changed) this.settings.toolbarLayout = customConfig.toolbarLayout;
 		this.settings.hiddenSectionActions = sectionActionConfig.hidden;
-		this.settings.dockActionLayout = dockActionLayout;
 		if (customConfig.changed || sectionActionConfig.changed || dockConfigChanged) await this.saveSettings();
 		guard();
 		// No runtime resources are installed until every asynchronous startup step

@@ -24,6 +24,60 @@ async function openHeaderNavigator(block: string) {
 }
 
 describe("Mica navigator branches", function () {
+	it("shows a distinct native SVG for each supported object kind", async function () {
+		const block = '.mica-lp[data-mica-block-id="nav-kind-identities"]';
+		const file = "Navigator object kinds.md";
+		const source = [
+			"````mica id=nav-kind-identities",
+			...NESTED.slice(0, 2),
+			"",
+			"~~~css",
+			".sample {color: teal}",
+			"~~~",
+			"",
+			"> [!note] Example reminder",
+			"> A callout in the same tab.",
+			"",
+			":::section",
+			"A combined section.",
+			":::",
+			...NESTED.slice(2),
+			"````",
+		].join("\n");
+		await seedAndOpenNote(file, source, { overwriteExisting: true });
+		await openHeaderNavigator(block);
+		const kinds = ["tabs", "tab", "grid", "cell", "section", "text", "code", "callout"];
+		const shapes = await browser.executeObsidian(
+			(_, panel, expected) =>
+				expected.map((kind) => {
+					const row = document.querySelector(panel + ` [data-mica-nav-kind="${kind}"]`);
+					const glyph = row?.querySelector('.mica-nav-ico[aria-hidden="true"] > svg');
+					return {
+						name: row?.getAttribute("aria-description"),
+						shape: glyph?.innerHTML,
+						label: row?.querySelector(".mica-nav-label")?.textContent,
+					};
+				}),
+			PANEL,
+			kinds,
+		);
+		expect(shapes.map(({ name }) => name)).toEqual([
+			"Tab group",
+			"Tab",
+			"Grid",
+			"Grid cell",
+			"Combined section",
+			"Text section",
+			"Code block",
+			"Callout",
+		]);
+		expect(shapes.every(({ shape, label }) => Boolean(shape && label))).toBe(true);
+		expect(new Set(shapes.map(({ shape }) => shape)).size).toBe(kinds.length);
+		expect(shapes[6].label).toBe("css");
+		await browser.keys("Escape");
+		await $(PANEL).waitForExist({ reverse: true });
+	});
+
 	it("collapses descendants without revealing a different tab or changing the note", async function () {
 		const file = "Navigator-branches.md";
 		const block = '.mica-lp[data-mica-block-id="nav-branches"]';

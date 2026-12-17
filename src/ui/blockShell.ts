@@ -29,7 +29,6 @@ import {
 	type NestedCallout,
 	type NestedCodeBlock,
 } from "./nestedCallouts";
-import { calloutCatalog } from "./calloutCatalog";
 import { EditorLightbox } from "./lightbox";
 import { VersionsModal } from "./versionsModal";
 import { DEFAULT_COPY_OPTIONS, type CopyOptions, type CopyTarget } from "./copyPayload";
@@ -59,7 +58,7 @@ import {
 } from "./dockScope";
 import { buildDockRuntimeSource, sourceWithDraft } from "./dockScopeRuntime";
 import { DockScopePicker } from "./dockScopePicker";
-import { mountTabNavigation, revealTabButton } from "./tabNavigation";
+import { mountTabNavigation, mountTabPicker, revealTabButton, type TabChoice } from "./tabNavigation";
 import { pinPanel } from "./popoverPosition";
 
 /** The hooks a rendered block uses to mutate itself (Live Preview only). */
@@ -1185,6 +1184,18 @@ function panelHeading(panel: HTMLElement, title: string, closeLabel: string, onC
 	return close;
 }
 
+const NAVIGATOR_TYPES = {
+	tabs: { label: "Tab group", icon: "panels-top-left" },
+	tab: { label: "Tab", icon: "panel-top" },
+	grid: { label: "Grid", icon: "layout-grid" },
+	cell: { label: "Grid cell", icon: "square" },
+	section: { label: "Combined section", icon: "group" },
+	text: { label: "Text section", icon: "align-left" },
+	code: { label: "Code block", icon: "square-code" },
+	callout: { label: "Callout", icon: "message-square" },
+} as const;
+type NavigatorType = keyof typeof NAVIGATOR_TYPES;
+
 /** The tree popover: jump to any tab/cell; shows per-tab word counts. */
 interface NavRow {
 	kind: "container" | "region";
@@ -1256,13 +1267,6 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx): void {
 	ownerDocument.addEventListener("pointerdown", onOut, true);
 	ownerDocument.addEventListener("keydown", onKey, true);
 
-	const ICONS: Record<string, string> = {
-		tabs: "app-window",
-		tab: "corner-down-right",
-		grid: "layout-grid",
-		cell: "square",
-		section: "group",
-	};
 	const rows: NavRow[] = [];
 	let branchCount = 0;
 	let tabStop: NavRow | undefined;
@@ -1305,17 +1309,26 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx): void {
 		host: HTMLElement,
 		parent: NavRow | undefined,
 		depth: number,
-		icon: string,
+		type: NavigatorType,
 		label: string,
 		count: number,
 		nav: Omit<NavRow, "el" | "parent" | "branch">,
 	): NavRow => {
 		const entry = host.createDiv({ cls: "mica-nav-entry" });
 		entry.style.paddingInlineStart = `min(35%, ${depth * 14}px)`;
-		const el = entry.createDiv({ cls: "mica-nav-row", attr: { title: label, role: "button" } });
+		const variant = NAVIGATOR_TYPES[type];
+		const el = entry.createDiv({
+			cls: "mica-nav-row",
+			attr: {
+				title: label,
+				role: "button",
+				"aria-description": variant.label,
+				"data-mica-nav-kind": type,
+			},
+		});
 		el.tabIndex = -1;
-		const ico = el.createSpan({ cls: "mica-nav-ico" });
-		setIcon(ico, icon);
+		const ico = el.createSpan({ cls: "mica-nav-ico", attr: { "aria-hidden": "true" } });
+		setIcon(ico, variant.icon);
 		el.createSpan({ cls: "mica-nav-label", text: label });
 		if (count)
 			el.createSpan({
@@ -1375,21 +1388,14 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx): void {
 	): void => {
 		if (!u.md.trim()) return;
 		const callout = parseCallout(u.md);
-		let icon = "text";
-		let label: string;
-		if (callout) {
-			icon =
-				calloutCatalog(ctx.app).find((t) => t.id === callout.type || t.aliases.includes(callout.type))?.icon ??
-				"megaphone";
-			label = callout.title || `[!${callout.type}]`;
-		} else if (u.md.trimStart().startsWith("\u0060\u0060\u0060")) {
-			icon = "square-code";
-			label = u.md.trimStart().slice(3).split("\n")[0].trim() || "code";
-		} else {
-			label = foldSummary(u.md);
-			if (label.length > 34) label = `${label.slice(0, 34)}…`;
-		}
-		addRow(host, owner, depth, icon, label, 0, {
+		const code = callout ? null : parseCodeFence(u.md);
+		let label = callout
+			? callout.title || `[!${callout.type}]`
+			: code
+				? code.language || "Code block"
+				: foldSummary(u.md);
+		if (!callout && !code && label.length > 34) label = `${label.slice(0, 34)}…`;
+		addRow(host, owner, depth, callout ? "callout" : code ? "code" : "text", label, 0, {
 			kind: "region",
 			path: parent,
 			parentPath: parent,
@@ -1430,7 +1436,7 @@ function openNavigator(cst: Cst, root: HTMLElement, ctx: RenderCtx): void {
 					n.name === "section"
 						? `Combined section · ${foldSummary(serializeCst({ children: n.children }))}`
 						: display || n.name;
-				const row = addRow(host, owner, depth, ICONS[n.name] ?? "square", label, wordCount(n.children), {
+				const row = addRow(host, owner, depth, n.name, label, wordCount(n.children), {
 					kind: "container",
 					path: p,
 					parentPath: path,
@@ -2945,7 +2951,8 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 
 	const btns: HTMLButtonElement[] = [];
 	const panelEls: HTMLElement[] = [];
-	const labels: string[] = [];
+	const labels: TabChoice[] = [];
+	const tabCopies: CopyControl[] = [];
 	const setSelected = (k: number, selected: boolean): void => {
 		btns[k].toggleClass("is-active", selected);
 		btns[k].setAttribute("aria-selected", String(selected));
@@ -2996,7 +3003,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				ctx.chip?.plugin.settings.enabledIconPacks ?? [],
 			);
 		const title = display || `Tab ${k + 1}`;
-		labels.push(title);
+		labels.push({ title });
 		btn.createSpan({ cls: "mica-tab-title", text: title, attr: { dir: "auto" } });
 		btn.addEventListener("click", () => activate(k));
 		const tabCopy: CopyControl = {
@@ -3006,43 +3013,39 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 			path: [...path, x.idx],
 			target: { nodes: [tab] },
 		};
-		const tabMenu = entityMenu(
-			chip,
-			ctx,
-			() => tabActions(ctx, path, x.idx, display, tab.title, chip, btn, tabCopy),
-			"Tab actions",
-			"mica-chip-menu",
-			{
-				menuOnly: true,
-				className: ctx.showTabActionMenuOnHover === false ? "mica-tab-menu-hidden" : "mica-tab-menu-hover",
-			},
-		);
+		tabCopies.push(tabCopy);
+		const actions = () => tabActions(ctx, path, x.idx, display, tab.title, chip, btn, tabCopy);
+		const tabMenu = entityMenu(chip, ctx, actions, "Tab actions", "mica-chip-menu", {
+			menuOnly: true,
+			className: ctx.showTabActionMenuOnHover === false ? "mica-tab-menu-hidden" : "mica-tab-menu-hover",
+		});
 		// Keep one Tab stop per tablist. The active tab owns its context menu.
 		if (tabMenu) {
 			tabMenu.element
 				.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')
 				?.setAttribute("tabindex", "-1");
 			btn.setAttribute("aria-keyshortcuts", "Shift+F10");
+			btn.addEventListener("keydown", (event) => {
+				if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+				event.preventDefault();
+				event.stopPropagation();
+				tabMenu.element.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')?.click();
+			});
+			chip.addEventListener("contextmenu", (event) => {
+				// A rename input still owns its native text context menu.
+				if (chip.querySelector(".mica-rename")) return;
+				event.preventDefault();
+				event.stopPropagation();
+				if (tabMenu.isOpen()) tabMenu.close();
+				ownMenu(ctx, showActionMenuAtEvent(event, actions()));
+			});
 		}
-		btn.addEventListener("keydown", (event) => {
-			if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-			event.preventDefault();
-			event.stopPropagation();
-			chip.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')?.click();
-		});
 
 		if (ctx.editable) {
 			chip.addClass("mica-chip-editable");
 			btn.addEventListener("dblclick", (e) => {
 				e.preventDefault();
 				startRename(chip, btn, ctx, path, x.idx, display, tab.title);
-			});
-			chip.addEventListener("contextmenu", (e) => {
-				e.preventDefault();
-				ownMenu(
-					ctx,
-					showActionMenuAtEvent(e, tabActions(ctx, path, x.idx, display, tab.title, chip, btn, tabCopy)),
-				);
 			});
 			makeDraggable(chip, "tab", [...path, x.idx], (op) => ctx.editable?.apply(op), chip);
 			const pendingRename = ctx.ui?.tabRename;
@@ -3068,7 +3071,9 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		});
 		// The chip already numbers this tab; the panel only takes the outline.
 		markInspectable(panel, ctx, `tab:${[...path, x.idx].join(".")}`, false);
-		const body = panel.createDiv({ cls: "mica-tab-body" });
+		// Reading themes may force every Markdown div to have visible overflow.
+		// The content cap and any nested rail need the actual semantic scroller.
+		const body = panel.createEl("section", { cls: "mica-tab-body" });
 		markGroupContainer(body, [...path, x.idx], tab.children.length);
 		// A freshly inserted tab is ACTIVATED but never auto-opens an editor —
 		// its empty body offers the "+ Add…" menu instead.
@@ -3125,7 +3130,17 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		sticky,
 		ctx,
 		() => {
-			const actions: ActionSpec[] = [copyAction(ctx, groupCopy)];
+			const copyGroup = copyAction(ctx, groupCopy);
+			const currentTab = tabCopies[active];
+			const actions: ActionSpec[] = [
+				currentTab
+					? {
+							...copyGroup,
+							label: "Copy tab or tab group…",
+							children: [copyAction(ctx, currentTab), copyGroup],
+						}
+					: copyGroup,
+			];
 			if (ctx.editable)
 				actions.push(
 					{
@@ -4048,7 +4063,7 @@ function renderGrid(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	node.children.forEach((c, idx) => {
 		if (c.kind !== "container" || c.name !== "cell") return;
 		const cellPath = [...path, idx];
-		const cell = grid.createDiv({ cls: "mica-cell" });
+		const cell = grid.createEl("section", { cls: "mica-cell" });
 		markInspectable(cell, ctx, `cell:${cellPath.join(".")}`);
 		cell.setAttribute("data-mica-idx", String(idx));
 		cell.setAttribute("data-mica-node", cellPath.join("."));
@@ -4314,6 +4329,57 @@ function renderFooter(root: HTMLElement, ctx: RenderCtx, chip: ChipInfo): Footer
 	return { bar, slot, cluster };
 }
 
+interface DockTabChoice extends TabChoice {
+	path: number[];
+	group: number;
+}
+
+/** Project the mounted CST in source order, including folded groups and tabs
+ * inside inactive panels. Reveal uses the same path as the Block Navigator. */
+function* dockTabChoices(cst: Cst): Generator<DockTabChoice> {
+	const path: number[] = [];
+	let groups = 0;
+	function* walk(
+		nodes: readonly MicaNode[],
+		context: { kind: "tabs"; id: number; label: string } | { kind: "grid" } | null = null,
+	): Generator<DockTabChoice> {
+		let sibling = 0;
+		for (const [index, node] of nodes.entries()) {
+			if (
+				node.kind !== "container" ||
+				node.name === "section" ||
+				(context?.kind === "tabs" && node.name !== "tab") ||
+				(context?.kind === "grid" && node.name !== "cell")
+			)
+				continue;
+			path.push(index);
+			if (node.name === "tabs") {
+				const id = ++groups;
+				const [title] = splitTitleAttrs(node.title);
+				yield* walk(node.children, {
+					kind: "tabs",
+					id,
+					label: title ? `Group ${id} · ${title}` : `Group ${id}`,
+				});
+			} else {
+				if (node.name === "tab" && context?.kind === "tabs") {
+					const [title] = splitTitleAttrs(node.title);
+					sibling++;
+					yield {
+						title: title || `Tab ${sibling}`,
+						context: context.label,
+						path: [...path],
+						group: context.id,
+					};
+				}
+				yield* walk(node.children, node.name === "grid" ? { kind: "grid" } : null);
+			}
+			path.pop();
+		}
+	}
+	yield* walk(cst.children);
+}
+
 function mountLongBlockStatus(
 	cst: Cst,
 	root: HTMLElement,
@@ -4515,6 +4581,34 @@ function mountLongBlockStatus(
 	const responsiveHost = createDiv();
 	responsiveHost.className = "mica-long-responsive-host";
 	travel.insertBefore(responsiveHost, jumps);
+	if (
+		mode === "contextual" &&
+		layout.has("all-tabs") &&
+		initial.index.byFamily.get("tab")?.length &&
+		!dockTabChoices(cst).next().done
+	) {
+		const choiceButton = iconButton(footer.cluster, "mica-head-btn", "panels-top-left", "All tabs");
+		choiceButton.dataset.micaDockAction = "all-tabs";
+		choiceButton.setAttribute("aria-haspopup", "dialog");
+		const openPicker = mountTabPicker(ctx.app, ctx.component);
+		choiceButton.addEventListener("click", () => {
+			const choices = [...dockTabChoices(cst)];
+			const first = choices[0];
+			if (!first) return;
+			const direct = responsiveHost.querySelector<HTMLElement>('[data-mica-action="all-tabs"]');
+			const anchor = choiceButton.getClientRects().length
+				? choiceButton
+				: direct?.getClientRects().length
+					? direct
+					: (responsiveHost.querySelector<HTMLElement>('[data-mica-responsive-role="overflow"]') ?? root);
+			const singleGroup = choices.every((tab) => tab.group === first.group);
+			const current = singleGroup ? (ctx.ui?.active.get(pathKey(first.path.slice(0, -1))) ?? 0) : -1;
+			openPicker(anchor, choices, current, (index) =>
+				revealNode(ctx, root, { path: choices[index].path, kind: "tab" }),
+			);
+		});
+		optionalActions.set("all-tabs", choiceButton);
+	}
 	const responsiveActions = mountResponsiveActionStrip(
 		responsiveHost,
 		() =>
@@ -4552,6 +4646,7 @@ function mountLongBlockStatus(
 				),
 		},
 	);
+	responsiveActions.element.querySelector('[data-mica-action="all-tabs"]')?.setAttribute("aria-haspopup", "dialog");
 	ctx.component.register(responsiveActions.destroy);
 	const refreshResponsiveActions = (): void => responsiveActions.refresh();
 	root.addEventListener("mica-dock-status-change", refreshResponsiveActions);
@@ -4591,7 +4686,9 @@ function mountLongBlockStatus(
 		for (const [id, element] of optionalActions) {
 			const allowed = layout.has(id);
 			const staysDirect = id === "history";
-			element.hidden = floating ? !allowed || !staysDirect : element.dataset.micaDockAvailable === "false";
+			element.hidden = floating
+				? !allowed || !staysDirect
+				: element.dataset.micaDockAvailable === "false" || (id === "all-tabs" && placement === "short");
 		}
 		for (const group of travel.querySelectorAll<HTMLElement>(".mica-block-edit-controls"))
 			group.hidden =

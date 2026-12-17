@@ -1,5 +1,5 @@
 import { $, browser, expect } from "@wdio/globals";
-import { seedAndOpenNote } from "../helpers";
+import { captureClipboardWrites, seedAndOpenNote } from "../helpers";
 import { exerciseTravelingNavigator } from "../navigatorJourney";
 import { assertPhoneViewport, tap, tapMenuItem, touchPoint, touchPointer } from "../touch";
 
@@ -141,9 +141,129 @@ describe("Touch qualification: startup and navigation", function () {
 				await $(DECK),
 			);
 			expect(active).toEqual({ paired: true, revealed: true });
+			if (mode === "preview") {
+				const group = DECK + " .mica-tab-nav-sticky";
+				const trigger = $(group + ' button[data-mica-action="copy-tabs"]');
+				await trigger.waitForDisplayed();
+				expect(await trigger.getAttribute("aria-label")).toBe("Copy tab or tab group…");
+				const size = await trigger.getSize();
+				expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(40);
+				const copied = await captureClipboardWrites(async () => {
+					await tap(trigger, "Copy tab or tab group");
+					await tapMenuItem("Copy tab “Lighting” contents");
+				});
+				expect(copied.map((text) => text.trimEnd())).toEqual(["Result 14 on this tab."]);
+			}
 			expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), note)).toBe(source);
 		});
 	}
+
+	it("copies one tab from menu-only tab group actions with true touch", async function () {
+		const file = "Touch menu-only tab copy.md";
+		const source = "Intro.\n\n```mica id=touch-copy-chooser\ntab: First\nOne.\n\ntab: Second\nTwo.\n```\n";
+		const block = '.mica-lp[data-mica-block-id="touch-copy-chooser"]';
+		type Layout = "responsive" | "menu-only";
+		type Host = { plugins: { getPlugin(id: string): { settings: { entityActionLayout: Layout } } } };
+		const setLayout = (layout: Layout) =>
+			browser.executeObsidian(({ app }, value) => {
+				const settings = (app as unknown as Host).plugins.getPlugin("mica").settings;
+				const previous = settings.entityActionLayout;
+				settings.entityActionLayout = value;
+				return previous;
+			}, layout);
+		const previous = await setLayout("menu-only");
+		try {
+			await seedAndOpenNote(file, source, { overwriteExisting: true });
+			const group = block + " .mica-tab-nav-sticky";
+			const more = $(group + ' button[aria-label="Tab group actions"][data-mica-overflow-actions~="copy-tabs"]');
+			await more.waitForDisplayed();
+			const copied = await captureClipboardWrites(async () => {
+				await tap(more, "Menu-only tab group actions");
+				await tapMenuItem("Copy tab or tab group…");
+				await tapMenuItem("Copy tab “First” contents");
+			});
+			expect(copied.map((text) => text.trimEnd())).toEqual(["One."]);
+			expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), file)).toBe(source);
+
+			await tap(more, "Menu-only tab group actions");
+			await tapMenuItem("Copy tab or tab group…");
+			const childVisible = () =>
+				browser.executeObsidian(() =>
+					Array.from(document.querySelectorAll<HTMLElement>("body > .menu .menu-item-title")).some(
+						(item) =>
+							item.textContent?.trim() === "Copy tab “First” contents" &&
+							item.getClientRects().length > 0 &&
+							getComputedStyle(item).visibility !== "hidden",
+					),
+				);
+			await browser.waitUntil(childVisible, { timeoutMsg: "The child copy menu never appeared" });
+			// Remove the rendered block through the real editor without an outside
+			// pointer click, which would itself dismiss an unmanaged native menu.
+			await browser.executeObsidian(({ app, obsidian }, path) => {
+				const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+				if (view?.file?.path !== path) throw new Error("The active synthetic note unexpectedly changed");
+				view.editor.setValue("The tab group was replaced.");
+			}, file);
+			await $(block).waitForExist({ reverse: true });
+			await browser.waitUntil(async () => !(await childVisible()), {
+				timeoutMsg: "The native child copy menu survived teardown of the tab group",
+			});
+		} finally {
+			await setLayout(previous);
+		}
+	});
+
+	it("opens All tabs from the traveling Reading dock with true touch", async function () {
+		const note = "Mobile traveling tabs in Reading.md";
+		const marker = '[data-mobile-qualification="reading-dock-tabs"]';
+		const source = [
+			"---",
+			`mica-id: "${crypto.randomUUID()}"`,
+			"---",
+			"",
+			"```mica id=touch-reading-dock-tabs",
+			"tab: Start",
+			...Array.from({ length: 60 }, (_, index) => [":::section", `Reading section ${index}.`, ":::"]).flat(),
+			"",
+			"tab: Finish",
+			"Arrived at the final tab.",
+			"```",
+		].join("\n");
+		await seedAndOpenNote(note, source, { mode: "preview", overwriteExisting: true });
+		await browser.waitUntil(() =>
+			browser.executeObsidian(({ app, obsidian }, filename) => {
+				const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+				if (view?.file?.path !== filename || view.getMode() !== "preview") return false;
+				const card = view.containerEl.querySelector<HTMLElement>(".markdown-reading-view .mica");
+				const pane = card?.closest<HTMLElement>(".markdown-preview-view");
+				if (!card || !pane || card.clientHeight < 1600) return false;
+				card.dataset.mobileQualification = "reading-dock-tabs";
+				pane.scrollTop += card.getBoundingClientRect().top - pane.getBoundingClientRect().top + 900;
+				pane.dispatchEvent(new Event("scroll"));
+				return true;
+			}, note),
+		);
+		const dock = marker + " .mica-long-dock .mica-long-travel:not(.is-jumps-only)";
+		const direct = $(dock + ' [data-mica-action="all-tabs"]');
+		const more = $(dock + ' [data-mica-responsive-role="overflow"]');
+		await browser.waitUntil(
+			async () =>
+				(await $(marker).getAttribute("data-mica-long-placement")) === "middle" &&
+				((await direct.isDisplayed()) || (await more.isDisplayed())),
+		);
+		if (await direct.isDisplayed()) await tap(await direct, "Reading dock All tabs");
+		else {
+			expect((await more.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain("all-tabs");
+			await tap(await more, "Reading dock actions");
+			await tapMenuItem("All tabs");
+		}
+		await tap(await $('.mica-tab-picker [data-position="2"]'), "Finish tab");
+		await $(".mica-tab-picker").waitForExist({ reverse: true });
+		await browser.waitUntil(async () =>
+			(await $(marker + " .mica-tab-panel.is-active").getText()).includes("Arrived at the final tab."),
+		);
+		expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), note)).toBe(source);
+	});
 
 	it("keeps the sticky Navigator reachable around native phone chrome", async function () {
 		await exerciseTravelingNavigator("direct-touch");

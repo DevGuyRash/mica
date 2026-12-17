@@ -102,6 +102,41 @@ export async function seedAndOpenNote(
 	);
 }
 
+type ClipboardFixture = Clipboard & { micaTestClipboard?: { writes: string[]; restore: () => void } };
+
+/** Observe exactly what a native user journey sends to the clipboard, without
+ * reading or replacing the system clipboard from a disposable vault. */
+export async function captureClipboardWrites(exercise: () => Promise<void>): Promise<string[]> {
+	await browser.executeObsidian(() => {
+		const clipboard = navigator.clipboard as ClipboardFixture;
+		if (clipboard.micaTestClipboard) throw new Error("Clipboard is already owned by another fixture");
+		const previous = Object.getOwnPropertyDescriptor(clipboard, "writeText");
+		const writes: string[] = [];
+		Object.defineProperty(clipboard, "writeText", {
+			configurable: true,
+			value: async (text: string) => {
+				writes.push(text);
+			},
+		});
+		clipboard.micaTestClipboard = {
+			writes,
+			restore: () => {
+				if (previous) Object.defineProperty(clipboard, "writeText", previous);
+				else Reflect.deleteProperty(clipboard, "writeText");
+				delete clipboard.micaTestClipboard;
+			},
+		};
+	});
+	try {
+		await exercise();
+		return await browser.executeObsidian(
+			() => (navigator.clipboard as ClipboardFixture).micaTestClipboard?.writes ?? [],
+		);
+	} finally {
+		await browser.executeObsidian(() => (navigator.clipboard as ClipboardFixture).micaTestClipboard?.restore());
+	}
+}
+
 /** Activate a menu item from the newest open menu, optionally using its visible direct-action equivalent. */
 export async function clickLatestMenuItem(title: string, allowDirect = false): Promise<void> {
 	await browser.waitUntil(

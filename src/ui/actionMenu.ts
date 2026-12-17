@@ -17,9 +17,8 @@ export interface ActionSpec {
 	overflowOnly?: boolean;
 	/** Never collapse this action into the ellipsis. */
 	pinned?: boolean;
-	/** Nested actions, shown as a second menu. Built from a plain `Menu` rather
-	 * than `MenuItem.setSubmenu`, which the supported API does not declare — and
-	 * the minimum-version E2E profile would be the one to discover that. */
+	/** Nested actions shown through a second native Menu; the supported API
+	 * does not declare MenuItem.setSubmenu. */
 	children?: readonly ActionSpec[];
 	run: () => void;
 }
@@ -30,7 +29,13 @@ export function setActionMenuTrigger(mode: ActionMenuTrigger): void {
 	triggerMode = mode;
 }
 
-export function populateActionMenu(menu: Menu, actions: readonly ActionSpec[]): void {
+type OpenMenuChildren = (actions: readonly ActionSpec[], event: MouseEvent | KeyboardEvent) => void;
+
+export function populateActionMenu(
+	menu: Menu,
+	actions: readonly ActionSpec[],
+	openChildren: OpenMenuChildren = openChildMenu,
+): void {
 	let first = true;
 	for (const action of actions) {
 		if (!first && action.separatorBefore) menu.addSeparator();
@@ -42,7 +47,7 @@ export function populateActionMenu(menu: Menu, actions: readonly ActionSpec[]): 
 			if (action.disabled) item.setDisabled(true);
 			if (action.danger) item.setWarning(true);
 			const children = action.children;
-			if (children?.length) item.onClick((event) => openChildMenu(children, event));
+			if (children?.length) item.onClick((event) => openChildren(children, event));
 			else item.onClick(() => action.run());
 		});
 	}
@@ -120,6 +125,7 @@ export function mountActionMenu(
 	let openTimer = 0;
 	let leaveTimer = 0;
 	let menu: Menu | null = null;
+	let destroyed = false;
 	let trigger = button;
 	let keyWindow: Window | null = null;
 	let releaseKeyTimer = 0;
@@ -170,11 +176,17 @@ export function mountActionMenu(
 	const open = (anchor: HTMLButtonElement, actions: readonly ActionSpec[], event?: MouseEvent): void => {
 		window.clearTimeout(openTimer);
 		window.clearTimeout(leaveTimer);
-		if (!anchor.isConnected || !actions.length || (menu && trigger === anchor)) return;
+		if (destroyed || !anchor.isConnected || !actions.length || (menu && trigger === anchor)) return;
 		hide();
 		releaseMenuKeys();
 		const current = new StripMenu();
-		populateActionMenu(current, actions);
+		populateActionMenu(current, actions, (children, selection) => {
+			if (menu && menu !== current) return;
+			// Native selection can already have hidden the parent. In either case,
+			// keep the child on this strip so teardown and Escape own its lifetime.
+			hide();
+			open(anchor, children, selection.instanceOf(MouseEvent) && selection.detail > 0 ? selection : undefined);
+		});
 		menu = current;
 		trigger = anchor;
 		current.onHide(() => closeState(current));
@@ -220,6 +232,7 @@ export function mountActionMenu(
 		isOpen: () => menu !== null,
 		close,
 		destroy: () => {
+			destroyed = true;
 			window.clearTimeout(openTimer);
 			window.clearTimeout(leaveTimer);
 			hide();
