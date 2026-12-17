@@ -1,8 +1,14 @@
 import { SuggestModal, setIcon, type App, type Component } from "obsidian";
 import { refreshTabDrag } from "./dnd";
+import { usableScrollerHeight } from "./longBlockControls";
 import { observeWidth } from "./responsiveActionStrip";
 
 type Choice = number | "next" | "previous";
+
+export interface TabChoice {
+	title: string;
+	context?: string;
+}
 const PAGE_SIZE = 60;
 
 /** Keep Obsidian's search, keyboard and dismissal semantics. The ordinal is a
@@ -15,7 +21,7 @@ class TabPicker extends SuggestModal<Choice> {
 
 	constructor(
 		app: App,
-		private readonly labels: readonly string[],
+		private readonly tabs: readonly TabChoice[],
 		private readonly current: number,
 		trigger: HTMLElement,
 		private readonly done: (index: number | undefined) => void,
@@ -48,10 +54,11 @@ class TabPicker extends SuggestModal<Choice> {
 			const position = /^#([1-9][0-9]*)$/.exec(query);
 			if (position) {
 				const index = Number(position[1]) - 1;
-				if (index < this.labels.length) this.matches.push(index);
+				if (index < this.tabs.length) this.matches.push(index);
 			} else {
-				this.labels.forEach((title, index) => {
-					if (!query || title.toLowerCase().includes(query)) this.matches.push(index);
+				this.tabs.forEach(({ title, context }, index) => {
+					if (!query || title.toLowerCase().includes(query) || context?.toLowerCase().includes(query))
+						this.matches.push(index);
 				});
 			}
 		}
@@ -71,7 +78,10 @@ class TabPicker extends SuggestModal<Choice> {
 		el.addClass("mica-tab-choice");
 		el.dataset.position = String(choice + 1);
 		el.createSpan({ cls: "mica-tab-number", text: String(choice + 1) });
-		el.createSpan({ cls: "mica-tab-title", text: this.labels[choice], attr: { dir: "auto" } });
+		const { title, context } = this.tabs[choice];
+		const text = el.createDiv({ cls: "mica-tab-choice-text" });
+		text.createSpan({ cls: "mica-tab-title", text: title, attr: { dir: "auto" } });
+		if (context) text.createDiv({ cls: "mica-tab-choice-context", text: context, attr: { dir: "auto" } });
 		if (choice === this.current) {
 			el.setAttribute("aria-current", "true");
 			el.createSpan({ cls: "mica-tab-current", text: "Current" });
@@ -101,6 +111,30 @@ class TabPicker extends SuggestModal<Choice> {
 		// Finish outside that close cycle, before handing focus back to this group.
 		queueMicrotask(() => this.done(this.choice));
 	}
+}
+
+/** The group and dock use the same modal lifecycle. Closing a torn-down
+ * view may restore Obsidian focus, but must not select a stale source path. */
+export function mountTabPicker(app: App, owner: Component) {
+	let picker: TabPicker | null = null;
+	let disposed = false;
+	owner.register(() => {
+		disposed = true;
+		picker?.close();
+	});
+	return (trigger: HTMLElement, tabs: readonly TabChoice[], current: number, choose: (index: number) => void) => {
+		if (picker || disposed || !tabs.length) return;
+		const announcesDialog = trigger.getAttribute("aria-haspopup") === "dialog";
+		if (announcesDialog) trigger.setAttribute("aria-expanded", "true");
+		picker = new TabPicker(app, tabs, current, trigger, (index) => {
+			picker = null;
+			if (announcesDialog) trigger.setAttribute("aria-expanded", "false");
+			if (disposed || !trigger.isConnected) return;
+			if (index === undefined) trigger.focus({ preventScroll: true });
+			else choose(index);
+		});
+		picker.open();
+	};
 }
 
 /** Scope incidental scrolling to the tab list: scrollIntoView can also
@@ -153,7 +187,7 @@ interface TabNavigation {
 	index?: { enabled: boolean; remember: (enabled: boolean) => void };
 	nav: HTMLElement;
 	sticky: HTMLElement;
-	labels: readonly string[];
+	labels: readonly TabChoice[];
 	active: () => number;
 	buttons: readonly HTMLButtonElement[];
 	choose: (index: number) => void;
@@ -193,6 +227,7 @@ export function mountTabNavigation(
 		setIcon(toggle, "panel-left");
 		// One list, one active item. Rotate navigation, scrolling and drag axes
 		// together, and keep the reader's choice when a narrow pane falls back.
+		const innerPort = group.closest<HTMLElement>(".mica-tab-body, .mica-cell");
 		const layout = (): void => {
 			const fits = group.clientWidth >= 38 * (parseFloat(group.win.getComputedStyle(group).fontSize) || 16);
 			const side = fits && index.enabled;
@@ -200,6 +235,16 @@ export function mountTabNavigation(
 			toggle.hidden = !fits;
 			toggle.setAttribute("aria-pressed", String(side));
 			group.toggleClass("mica-side-index", side);
+			const style = side && innerPort ? innerPort.win.getComputedStyle(innerPort) : null;
+			const localHeight =
+				innerPort && style && /^(auto|scroll|overlay)$/.test(style.overflowY)
+					? usableScrollerHeight(innerPort, style) + "px"
+					: "";
+			const property = "--mica-side-inner-height";
+			if (group.style.getPropertyValue(property) !== localHeight) {
+				if (localHeight) group.style.setProperty(property, localHeight);
+				else group.style.removeProperty(property);
+			}
 			nav.dataset.axis = side ? "y" : "x";
 			nav.setAttribute("aria-orientation", side ? "vertical" : "horizontal");
 		};
@@ -212,18 +257,15 @@ export function mountTabNavigation(
 			revealTabButton(nav, buttons[active()]);
 		});
 		owner.register(observeWidth(group, layout));
+		if (innerPort) owner.register(observeWidth(innerPort, layout));
 	}
-	let picker: TabPicker | null = null;
-	let disposed = false;
-	const stop = observeWidth(nav, () => {
-		// Auto-revealing the selected tab mid-drag would undo a deliberate pan.
-		if (!refreshTabDrag(nav)) revealTabButton(nav, buttons[active()]);
-	});
-	owner.register(() => {
-		disposed = true;
-		stop();
-		picker?.close();
-	});
+	const openPicker = mountTabPicker(app, owner);
+	owner.register(
+		observeWidth(nav, () => {
+			// Auto-revealing the selected tab mid-drag would undo a deliberate pan.
+			if (!refreshTabDrag(nav)) revealTabButton(nav, buttons[active()]);
+		}),
+	);
 	trigger.addEventListener("pointerdown", (event) => {
 		event.preventDefault();
 		event.stopPropagation();
@@ -233,15 +275,6 @@ export function mountTabNavigation(
 	});
 	trigger.addEventListener("click", (event) => {
 		event.stopPropagation();
-		if (picker || disposed) return;
-		trigger.setAttribute("aria-expanded", "true");
-		picker = new TabPicker(app, labels, active(), trigger, (index) => {
-			picker = null;
-			trigger.setAttribute("aria-expanded", "false");
-			if (disposed || !trigger.isConnected) return;
-			if (index === undefined) trigger.focus({ preventScroll: true });
-			else choose(index);
-		});
-		picker.open();
+		openPicker(trigger, labels, active(), choose);
 	});
 }

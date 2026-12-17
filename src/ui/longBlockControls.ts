@@ -27,7 +27,9 @@ interface Manager {
 	frame: number;
 	fallback: number;
 	settleTimer: number;
+	paneHeight: number;
 	onScroll: () => void;
+	onResize: () => void;
 }
 
 const managers = new Map<HTMLElement | Window, Manager>();
@@ -67,9 +69,7 @@ export function mountLongBlockObserver(
 			return;
 		}
 		const manager = managerFor(scrollTarget(root));
-		entry.owner = manager;
-		manager.entries.add(entry);
-		manager.resize?.observe(root);
+		attachEntry(manager, entry);
 		schedule(manager);
 		scheduleSettled(manager);
 	};
@@ -128,22 +128,38 @@ function managerFor(target: HTMLElement | Window): Manager {
 		frame: 0,
 		fallback: 0,
 		settleTimer: 0,
+		paneHeight: usablePaneHeight(target),
 		onScroll: () => {
 			schedule(manager);
 			scheduleSettled(manager);
 		},
+		onResize: () => {
+			const height = usablePaneHeight(target);
+			if (height !== manager.paneHeight) {
+				manager.paneHeight = height;
+				for (const entry of manager.entries) entry.root.style.setProperty("--mica-pane-height", height + "px");
+			}
+			manager.onScroll();
+		},
 	};
 	if (typeof ResizeObserver !== "undefined") {
-		manager.resize = new ResizeObserver(() => {
-			schedule(manager);
-			scheduleSettled(manager);
+		manager.resize = new ResizeObserver((observed) => {
+			if (observed.some(({ target: element }) => element === target)) manager.onResize();
+			else manager.onScroll();
 		});
-		if (target instanceof HTMLElement) manager.resize.observe(target);
+		if (!(target instanceof Window)) manager.resize.observe(target);
 	}
 	target.addEventListener("scroll", manager.onScroll, { passive: true });
-	window.addEventListener("resize", manager.onScroll, { passive: true });
+	scrollTargetWindow(target).addEventListener("resize", manager.onResize, { passive: true });
 	managers.set(target, manager);
 	return manager;
+}
+
+function attachEntry(manager: Manager, entry: Entry): void {
+	entry.owner = manager;
+	manager.entries.add(entry);
+	manager.resize?.observe(entry.root);
+	entry.root.style.setProperty("--mica-pane-height", manager.paneHeight + "px");
 }
 
 function scheduleSettled(manager: Manager): void {
@@ -183,9 +199,7 @@ function schedule(manager: Manager): void {
 				manager.entries.delete(entry);
 				manager.resize?.unobserve(entry.root);
 				const currentManager = managerFor(currentTarget);
-				currentManager.entries.add(entry);
-				currentManager.resize?.observe(entry.root);
-				entry.owner = currentManager;
+				attachEntry(currentManager, entry);
 				schedule(currentManager);
 				continue;
 			}
@@ -241,9 +255,23 @@ function destroyManager(manager: Manager): void {
 	if (manager.fallback) window.clearTimeout(manager.fallback);
 	if (manager.settleTimer) window.clearTimeout(manager.settleTimer);
 	manager.target.removeEventListener("scroll", manager.onScroll);
-	window.removeEventListener("resize", manager.onScroll);
+	scrollTargetWindow(manager.target).removeEventListener("resize", manager.onResize);
 	manager.resize?.disconnect();
 	managers.delete(manager.target);
+}
+
+function scrollTargetWindow(target: HTMLElement | Window): Window {
+	return target instanceof Window ? target : target.win;
+}
+
+/** Sticky positioning starts at the scrollport's padded edge. */
+export function usableScrollerHeight(target: HTMLElement, style = target.win.getComputedStyle(target)): number {
+	const padding = Number.parseFloat(style.paddingBlockStart) || 0;
+	return Math.floor(Math.max(0, target.clientHeight - padding));
+}
+
+function usablePaneHeight(target: HTMLElement | Window): number {
+	return target instanceof Window ? target.innerHeight : usableScrollerHeight(target);
 }
 
 function viewportRect(target: HTMLElement | Window): Pick<DOMRect, "top" | "bottom" | "height"> {

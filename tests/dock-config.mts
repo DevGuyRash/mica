@@ -14,6 +14,17 @@ import { buildScopeIndexFromCst } from "../src/ui/versionScopeCore.ts";
 assert.deepEqual(normalizeDockActionLayout(undefined), DEFAULT_DOCK_ACTION_LAYOUT);
 assert.deepEqual(normalizeDockActionLayout(["copy", "copy", "unknown", "history"]), ["copy", "history"]);
 assert.deepEqual(normalizeDockActionLayout([]), []);
+assert.ok(normalizeDockActionLayout(undefined).includes("all-tabs"), "rendered tab access is in new dock layouts");
+assert.deepEqual(normalizeDockActionLayout(["all-tabs", "copy"]), ["all-tabs", "copy"]);
+assert.deepEqual(normalizeDockActionLayout(["copy", "history"]), ["copy", "history"], "saved omissions are respected");
+
+const legacyDock = ["copy", "save", "undo", "redo", "history", "revert", "jump-top", "jump-bottom"];
+assert.deepEqual(normalizeDockActionLayout(legacyDock, true), DEFAULT_DOCK_ACTION_LAYOUT);
+assert.deepEqual(normalizeDockActionLayout(legacyDock), legacyDock, "an old-shaped opt-out must survive restart");
+assert.deepEqual(normalizeDockActionLayout([...legacyDock].reverse(), true), [...legacyDock].reverse());
+assert.deepEqual(normalizeDockActionLayout([...legacyDock, "unknown"], true), legacyDock);
+assert.deepEqual(normalizeDockActionLayout(["copy", "navigator"], true), ["copy", "navigator"]);
+assert.deepEqual(normalizeDockActionLayout([], true), []);
 
 const leaf = (text: string): MicaNode => ({ kind: "leaf", text, is_code: false });
 const container = (name: string, title: string, children: MicaNode[]): MicaNode => ({

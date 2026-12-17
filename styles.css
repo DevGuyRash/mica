@@ -200,7 +200,9 @@ body[data-mica-density="compact"],
 	background: var(--mica-surface);
 	border: 1px solid var(--mica-border);
 	border-radius: var(--mica-radius);
-	overflow: hidden;
+	/* Clip the card without turning it into a sticky scroll ancestor. */
+	overflow: clip;
+	display: flow-root;
 }
 
 /* Lucide icons inside controls — crisp and uniformly sized (replaces the old
@@ -373,7 +375,17 @@ body[data-mica-density="compact"],
 	padding: 5px;
 	border: 0;
 	border-inline-end: 1px solid var(--mica-border);
-	max-height: clamp(12rem, 52vh, 33rem);
+	/* The grid row limits travel; the actual note pane limits rail height. */
+	position: sticky;
+	inset-block-start: var(--mica-long-dock-offset);
+	box-sizing: border-box;
+	block-size: min(
+		100%,
+		max(
+			0px,
+			calc(var(--mica-side-inner-height, var(--mica-pane-height, 100dvh)) - 2 * var(--mica-long-dock-offset))
+		)
+	);
 }
 .mica-side-index > .mica-tab-nav-outer > .mica-tab-nav-sticky {
 	order: -1;
@@ -435,9 +447,13 @@ body[data-mica-density="compact"],
 	gap: 12px;
 	padding: 8px 12px;
 }
-.mica-tab-choice .mica-tab-title {
+.mica-tab-choice-text {
 	min-width: 0;
 	overflow-wrap: anywhere;
+}
+.mica-tab-choice-context {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
 }
 .mica-tab-number {
 	min-width: 2ch;
@@ -1168,9 +1184,7 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 		transform 120ms ease;
 }
 
-.mica[data-mica-long-placement="middle"]:hover .mica-long-dock > .mica-long-travel,
-.mica[data-mica-long-placement="middle"]:focus-within .mica-long-dock > .mica-long-travel,
-.markdown-source-view .mica[data-mica-long-placement="middle"] .mica-long-dock > .mica-long-travel,
+.mica[data-mica-long-placement="middle"] .mica-long-dock > .mica-long-travel,
 .mica-live-long-dock-portal[data-mica-long-placement="middle"] .mica-long-dock > .mica-long-travel,
 .mica-long-dock > .mica-long-travel:focus-within,
 .mica-long-dock > .mica-long-travel.is-jumps-only.is-visible {
@@ -3868,14 +3882,21 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	overflow-x: auto;
 	max-width: 100%;
 }
-.mica[data-mica-wrap="off"] .mica-tab-body,
-.mica[data-mica-wrap="off"] .mica-block-body {
+/* Real content caps remain scroll containers. Uncapped inner tab/cell bodies
+   must not capture sticky descendants, including a nested group's Side index. */
+.mica-tab-body {
 	overflow-x: hidden;
 }
-/* Regardless of mode, the body itself never becomes the scroller. */
-.mica-tab-body,
 .mica-block-body {
-	overflow-x: hidden;
+	overflow-x: clip;
+	display: flow-root;
+}
+@container style(--mica-content-max-height: none) {
+	.mica-tab-body,
+	.mica-cell {
+		overflow: clip;
+		display: flow-root;
+	}
 }
 .mica-md {
 	min-width: 0;
@@ -4045,8 +4066,16 @@ body[data-mica-grip="left"] .mica-grid-tools {
 }
 .mica-nav-ico {
 	display: inline-flex;
-	flex-shrink: 0;
-	opacity: 0.8;
+	align-items: center;
+	justify-content: center;
+	flex: 0 0 21px;
+	height: 21px;
+	border-radius: var(--mica-ctrl-radius);
+	background: var(--background-modifier-hover);
+	color: var(--text-muted);
+}
+.mica-nav-row:is([data-mica-nav-kind="tabs"], [data-mica-nav-kind="tab"], [data-mica-nav-kind="grid"]) .mica-nav-ico {
+	color: var(--mica-accent);
 }
 .mica-nav-ico svg.svg-icon {
 	--icon-size: 13px;

@@ -21,6 +21,7 @@ import { OBSIDIAN_CALLOUT_TYPES } from "./wasm/bridge";
 import { SECTION_ACTION_OPTIONS, type SectionActionPreferenceId } from "./ui/sectionActionPrefs";
 import {
 	DEFAULT_DOCK_ACTION_LAYOUT,
+	DOCK_ACTION_LAYOUT_DEFAULT_EPOCH,
 	DOCK_ACTION_OPTIONS,
 	type DockActionId,
 	type DockCopyTargetMode,
@@ -71,6 +72,8 @@ export interface MicaSettings {
 	dockCopyTargetMode: DockCopyTargetMode;
 	/** Ordered actions shown by the traveling dock. */
 	dockActionLayout: DockActionId[];
+	/** Which released defaults this layout has already had a chance to inherit. */
+	dockActionLayoutDefaultEpoch: number;
 	/** Floating dock surface treatment; header/footer placements keep normal chrome. */
 	dockSurface: DockSurfaceMode;
 	dockCustomBackground: string;
@@ -159,6 +162,7 @@ export const DEFAULT_SETTINGS: MicaSettings = {
 	longBlockControls: "contextual",
 	dockCopyTargetMode: "contextual",
 	dockActionLayout: [...DEFAULT_DOCK_ACTION_LAYOUT],
+	dockActionLayoutDefaultEpoch: DOCK_ACTION_LAYOUT_DEFAULT_EPOCH,
 	dockSurface: "frosted",
 	dockCustomBackground: "#20252b",
 	dockCustomForeground: "#f1f3f5",
@@ -226,6 +230,7 @@ export const SETTING_LIFECYCLES = {
 	longBlockControls: "open-widget-rerender",
 	dockCopyTargetMode: "open-widget-rerender",
 	dockActionLayout: "open-widget-rerender",
+	dockActionLayoutDefaultEpoch: "next-startup",
 	dockSurface: "immediate-runtime",
 	dockCustomBackground: "immediate-runtime",
 	dockCustomForeground: "immediate-runtime",
