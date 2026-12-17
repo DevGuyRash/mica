@@ -2,7 +2,7 @@ import type { Component } from "obsidian";
 
 export type LongBlockPlacement = "short" | "top" | "middle" | "bottom";
 export type LongBlockControlMode = "contextual" | "jumps-only" | "off";
-export interface LongBlockViewport {
+interface LongBlockViewport {
 	top: number;
 	bottom: number;
 	height: number;
@@ -17,7 +17,6 @@ interface Entry {
 	last: LongBlockPlacement | null;
 	owner: Manager | null;
 	frameRect: DOMRect | null;
-	onScrollSettled?: (viewport: LongBlockViewport) => void;
 }
 
 interface Manager {
@@ -26,7 +25,6 @@ interface Manager {
 	resize: ResizeObserver | null;
 	frame: number;
 	fallback: number;
-	settleTimer: number;
 	paneHeight: number;
 	onScroll: () => void;
 	onResize: () => void;
@@ -42,7 +40,6 @@ export function mountLongBlockObserver(
 	mode: LongBlockControlMode,
 	component: Component,
 	place: (placement: LongBlockPlacement) => void,
-	onScrollSettled?: (viewport: LongBlockViewport) => void,
 ): void {
 	const entry: Entry = {
 		root,
@@ -53,7 +50,6 @@ export function mountLongBlockObserver(
 		last: null,
 		owner: null,
 		frameRect: null,
-		onScrollSettled,
 	};
 	let connectTimer = 0;
 	let connectAttempts = 0;
@@ -71,7 +67,6 @@ export function mountLongBlockObserver(
 		const manager = managerFor(scrollTarget(root));
 		attachEntry(manager, entry);
 		schedule(manager);
-		scheduleSettled(manager);
 	};
 	connectTimer = window.setTimeout(attach, 0);
 	component.register(() => {
@@ -127,11 +122,9 @@ function managerFor(target: HTMLElement | Window): Manager {
 		resize: null,
 		frame: 0,
 		fallback: 0,
-		settleTimer: 0,
 		paneHeight: usablePaneHeight(target),
 		onScroll: () => {
 			schedule(manager);
-			scheduleSettled(manager);
 		},
 		onResize: () => {
 			const height = usablePaneHeight(target);
@@ -162,19 +155,6 @@ function attachEntry(manager: Manager, entry: Entry): void {
 	entry.root.style.setProperty("--mica-pane-height", manager.paneHeight + "px");
 }
 
-function scheduleSettled(manager: Manager): void {
-	if (manager.settleTimer) window.clearTimeout(manager.settleTimer);
-	manager.settleTimer = window.setTimeout(() => {
-		manager.settleTimer = 0;
-		const viewport = viewportRect(manager.target);
-		const owner = readingBandOwner(manager, viewport);
-		for (const entry of manager.entries) {
-			if (entry !== owner || entry.mode === "off" || !entry.onScrollSettled) continue;
-			entry.onScrollSettled(viewport);
-		}
-	}, 120);
-}
-
 function schedule(manager: Manager): void {
 	if (manager.frame || manager.fallback) return;
 	const run = (): void => {
@@ -184,7 +164,7 @@ function schedule(manager: Manager): void {
 		manager.frame = 0;
 		manager.fallback = 0;
 		const viewport = viewportRect(manager.target);
-		const bandOwner = readingBandOwner(manager, viewport, true);
+		const bandOwner = readingBandOwner(manager, viewport);
 		for (const entry of manager.entries) {
 			if (!entry.root.isConnected) {
 				entry.frameRect = null;
@@ -233,14 +213,14 @@ function schedule(manager: Manager): void {
 /** Exactly one overlapping block owns the middle floating cluster. Prefer the
  * smallest block containing the reading band, which naturally selects a
  * nested block over a broad ancestor without relying on DOM order. */
-function readingBandOwner(manager: Manager, viewport: LongBlockViewport, retainFrameRects = false): Entry | null {
+function readingBandOwner(manager: Manager, viewport: LongBlockViewport): Entry | null {
 	const y = viewport.top + viewport.height * 0.35;
 	let owner: Entry | null = null;
 	let ownerHeight = Number.POSITIVE_INFINITY;
 	for (const entry of manager.entries) {
 		if (!entry.root.isConnected || entry.mode === "off") continue;
 		const block = entry.root.getBoundingClientRect();
-		if (retainFrameRects) entry.frameRect = block;
+		entry.frameRect = block;
 		if (block.height <= 800 || block.height <= viewport.height * 1.25) continue;
 		if (block.top > y || block.bottom < y) continue;
 		if (block.height >= ownerHeight) continue;
@@ -253,7 +233,6 @@ function readingBandOwner(manager: Manager, viewport: LongBlockViewport, retainF
 function destroyManager(manager: Manager): void {
 	if (manager.frame) window.cancelAnimationFrame(manager.frame);
 	if (manager.fallback) window.clearTimeout(manager.fallback);
-	if (manager.settleTimer) window.clearTimeout(manager.settleTimer);
 	manager.target.removeEventListener("scroll", manager.onScroll);
 	scrollTargetWindow(manager.target).removeEventListener("resize", manager.onResize);
 	manager.resize?.disconnect();

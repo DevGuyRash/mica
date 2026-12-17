@@ -184,7 +184,7 @@ export const DEFAULT_SETTINGS: MicaSettings = {
 	dragHandlePosition: "right",
 	actionMenuTrigger: "click",
 	entityActionLayout: "responsive",
-	showTabActionMenuOnHover: true,
+	showTabActionMenuOnHover: false,
 	hiddenSectionActions: [],
 	editorClickOutside: "nothing",
 	showOutlines: false,

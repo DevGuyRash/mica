@@ -98,33 +98,58 @@ export async function exerciseTravelingNavigator(journey: "desktop" | "direct-to
 					const host = app as unknown as Host;
 					host.vault.setConfig("showViewHeader", false);
 					host.vault.setConfig("floatingNavigation", floats);
-					if (hides) host.mobileNavbar.hideNavigation();
-					else host.mobileNavbar.restoreNavigation();
-					const paint = () =>
-						new Promise<void>((resolve) =>
-							requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-						);
-					await paint();
-					// Only inspect native chrome to prove the fixture state. The tap and
-					// all user-visible results below target Mica's own controls.
-					const header = document
-						.querySelector(selector)
-						?.closest(".workspace-leaf-content")
-						?.querySelector<HTMLElement>(".view-header");
-					if (!header) throw new Error("The emulated Obsidian view did not have its native phone header");
-					await Promise.allSettled(header.getAnimations().map((animation) => animation.finished));
-					await paint();
-					const classes = document.body.classList;
-					const style = getComputedStyle(header);
-					return {
-						phone: classes.contains("is-phone") && matchMedia("(any-pointer: coarse)").matches,
-						preference: host.vault.getConfig("showViewHeader"),
-						preferenceClass: classes.contains("show-view-header"),
-						floating: classes.contains("is-floating-nav"),
-						hidden: classes.contains("is-hidden-nav"),
-						display: style.display,
-						opacity: style.opacity,
+					const sample = () => {
+						const header = document
+							.querySelector(selector)
+							?.closest(".workspace-leaf-content")
+							?.querySelector<HTMLElement>(".view-header");
+						if (!header) throw new Error("The emulated Obsidian view did not have its native phone header");
+						const classes = document.body.classList;
+						const style = getComputedStyle(header);
+						return {
+							phone: classes.contains("is-phone") && matchMedia("(any-pointer: coarse)").matches,
+							preference: host.vault.getConfig("showViewHeader"),
+							preferenceClass: classes.contains("show-view-header"),
+							floating: classes.contains("is-floating-nav"),
+							hidden: classes.contains("is-hidden-nav"),
+							display: style.display,
+							opacity: style.opacity,
+						};
 					};
+					const waitForChrome = async (hidden: boolean) => {
+						const deadline = performance.now() + 2500;
+						let stable = 0;
+						let state = sample();
+						do {
+							await new Promise<void>((resolve) => setTimeout(resolve, 20));
+							state = sample();
+							if (
+								state.phone &&
+								state.preference === false &&
+								!state.preferenceClass &&
+								state.floating === floats &&
+								state.hidden === hidden &&
+								state.display === "flex" &&
+								state.opacity === (hidden ? "0" : "1")
+							)
+								stable++;
+							else stable = 0;
+						} while (stable < 3 && performance.now() < deadline);
+						return { state, stable };
+					};
+					// Settings and the previous touch can still be restoring the native
+					// header. Establish the requested mode in a settled shown state
+					// before applying the next (hidden) state exactly once.
+					host.mobileNavbar.restoreNavigation();
+					const shown = await waitForChrome(false);
+					if (shown.stable < 3)
+						throw new Error(`Native phone chrome did not settle shown: ${JSON.stringify(shown.state)}`);
+					if (!hides) return shown.state;
+					host.mobileNavbar.hideNavigation();
+					const hidden = await waitForChrome(true);
+					if (hidden.stable < 3)
+						throw new Error(`Native phone chrome did not settle hidden: ${JSON.stringify(hidden.state)}`);
+					return hidden.state;
 				},
 				block,
 				floating,

@@ -1116,7 +1116,8 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 
 .mica-long-dock {
 	position: absolute;
-	inset-inline-end: max(var(--mica-long-dock-offset), env(safe-area-inset-right, 0px));
+	inset-inline: max(var(--mica-long-dock-offset), env(safe-area-inset-left, 0px))
+		max(var(--mica-long-dock-offset), env(safe-area-inset-right, 0px));
 	top: 0;
 	display: flex;
 	flex-direction: column;
@@ -1167,7 +1168,7 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 	 * block/editor and moves non-fitting actions into overflow.
 	 */
 	width: max-content;
-	max-width: min(34rem, calc(100vw - 32px));
+	max-width: min(34rem, 100%);
 	box-sizing: border-box;
 	padding: 3px 5px;
 	border: 1px solid var(--mica-long-dock-border);
@@ -1206,6 +1207,31 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 
 .mica-long-dock > .mica-long-travel > .mica-long-dock-name {
 	display: block;
+}
+/* The scope breadcrumb already names the owner. Keep the separate block
+ * name only when Copy has been removed from the user's action layout. */
+.mica-long-dock > .mica-scope-dock > .mica-long-dock-name {
+	display: none;
+}
+.mica-long-dock > .mica-scope-dock {
+	gap: 5px;
+}
+.mica-scope-dock .mica-long-scope-text {
+	display: flex;
+	min-width: 0;
+}
+.mica-scope-parent,
+.mica-scope-leaf {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.mica-scope-parent {
+	flex: 0 1 auto;
+}
+.mica-scope-leaf {
+	flex: 0 0 auto;
+	max-inline-size: 8rem;
 }
 
 .mica-long-jumps {
@@ -4152,7 +4178,8 @@ body[data-mica-grip="left"] .mica-grid-tools {
 		opacity: 0.8;
 		pointer-events: auto;
 	}
-	.mica-tab-chip > .mica-tab-menu-hover > .mica-chip-menu {
+	.mica-tab-chip > .mica-responsive-actions.mica-tab-menu-hidden,
+	.mica-tab-chip > .mica-responsive-actions > .mica-chip-menu {
 		opacity: 0.8;
 		pointer-events: auto;
 	}
@@ -4824,13 +4851,16 @@ body[data-mica-dock-surface="custom"] {
  * Wider split panes keep their useful context text and let flex shrinking plus
  * the responsive action strip handle local pressure. */
 @media (max-width: 520px) {
-	.mica-long-scope-text,
+	.mica-scope-parent,
 	.mica-source-dock-target-text,
 	.mica-long-dock-name,
 	.mica-source-dock-name {
 		display: none;
 	}
 
+	.mica-scope-leaf {
+		max-inline-size: 5rem;
+	}
 	.mica-long-scope,
 	.mica-source-dock-target {
 		padding-inline: 4px;

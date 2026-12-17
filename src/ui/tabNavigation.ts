@@ -213,12 +213,13 @@ export function mountTabNavigation(
 	trigger.createSpan({ cls: "mica-tab-caption", text: "All tabs" });
 	trigger.createSpan({ cls: "mica-tab-count", text: String(labels.length) });
 	setIcon(trigger.createSpan({ cls: "mica-tab-chevron" }), "chevron-down");
-	if (index && buttons.length >= 5) {
+	if (index) {
 		const toggle = sticky.createEl("button", {
 			cls: "clickable-icon mica-tab-index",
 			attr: {
 				type: "button",
 				"aria-label": "Side index",
+				title: "Side index",
 				"aria-pressed": "false",
 				"data-mica-action": "tab-index",
 			},
@@ -229,7 +230,7 @@ export function mountTabNavigation(
 		// together, and keep the reader's choice when a narrow pane falls back.
 		const innerPort = group.closest<HTMLElement>(".mica-tab-body, .mica-cell");
 		const layout = (): void => {
-			const fits = group.clientWidth >= 38 * (parseFloat(group.win.getComputedStyle(group).fontSize) || 16);
+			const fits = group.clientWidth >= 35 * (parseFloat(group.win.getComputedStyle(group).fontSize) || 16);
 			const side = fits && index.enabled;
 			if (!fits && toggle === group.ownerDocument.activeElement) trigger.focus({ preventScroll: true });
 			toggle.hidden = !fits;

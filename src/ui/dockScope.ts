@@ -41,6 +41,15 @@ export interface DockDraftOverlay {
 	text: string;
 }
 
+/** A guarded local region draft cannot replace its owning tab or group. */
+export function isDockDraftAncestor(target: VersionScope, draftPath: readonly number[]): boolean {
+	return (
+		(target.kind === "tab" || target.kind === "tabs") &&
+		target.path.length <= draftPath.length &&
+		target.path.every((index, depth) => draftPath[depth] === index)
+	);
+}
+
 export interface DockPinStore {
 	get: () => ScopeLocator | undefined;
 	set: (locator: ScopeLocator | undefined) => void;
@@ -95,6 +104,13 @@ export class DockTargetController {
 		this.emit();
 	}
 
+	/** Remember an explicit rendered-pane tab activation or focus transition. */
+	setSelected(key: string): void {
+		if (!this.index.byKey.has(key) || this.automaticKey === key) return;
+		this.automaticKey = key;
+		this.emit();
+	}
+
 	setFocused(key: string | null): void {
 		const next = key && this.index.byKey.has(key) ? key : null;
 		if (next === this.focusedKey) return;
@@ -131,12 +147,33 @@ export class DockTargetController {
 		return describeTarget(this.index, this.cst, scope, this.current().reason);
 	}
 
-	resolveIn(index: ScopeIndex): { scope: VersionScope; reason: DockTargetReason } | null {
+	ancestor(kind: "tab" | "tabs", candidate = this.current().scope): VersionScope | undefined {
+		for (
+			let scope: VersionScope | undefined = candidate;
+			scope;
+			scope = this.index.byKey.get(scope.parentKey ?? "")
+		) {
+			if (scope.kind === kind) return scope;
+		}
+		return undefined;
+	}
+
+	resolveIn(
+		index: ScopeIndex,
+		kind: "current" | "tab" | "tabs" = "current",
+		provenDraftAncestor?: (scope: VersionScope) => boolean,
+	): { scope: VersionScope; reason: DockTargetReason } | null {
 		const current = this.current();
-		const direct = index.byKey.get(current.scope.key);
-		if (direct) return { scope: direct, reason: current.reason };
-		const resolved = resolveScope(index, locatorFor(current.scope, this.index));
-		if (resolved.kind !== "exact") return null;
+		const target = kind === "current" ? current.scope : this.ancestor(kind, current.scope);
+		if (!target) return null;
+		const direct = index.byKey.get(target.key);
+		if (direct && (index.source === this.index.source || target.kind === "block" || provenDraftAncestor?.(target)))
+			return { scope: direct, reason: current.reason };
+		const locator = locatorFor(target, this.index);
+		const original = resolveScope(this.index, locator);
+		if (original.kind !== "exact" || original.scope.key !== target.key) return null;
+		const resolved = resolveScope(index, locator);
+		if (resolved.kind !== "exact" || resolved.evidence !== "fingerprint") return null;
 		return { scope: resolved.scope, reason: current.reason };
 	}
 
@@ -206,7 +243,10 @@ export function dockScopeLabel(index: ScopeIndex, cst: Cst, scope: VersionScope)
 		const title = node?.kind === "container" ? visibleTitle(node.title) : "";
 		return `Tab · ${title || `Tab ${scope.siblingOrdinal + 1}`}`;
 	}
-	if (scope.kind === "tabs") return "Tab group";
+	if (scope.kind === "tabs") {
+		const title = node?.kind === "container" ? visibleTitle(node.title) : "";
+		return title || "Tab group";
+	}
 	if (scope.kind === "grid") {
 		const cols = node?.kind === "container" ? Number(attribute(node.title, "cols") ?? 2) || 2 : 2;
 		const cells =

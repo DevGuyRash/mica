@@ -2,7 +2,7 @@ import { MarkdownRenderChild, TFile } from "obsidian";
 import type MicaPlugin from "../main";
 import { parseBlock, scanBlocksView, type BlockView } from "../wasm/bridge";
 import { renderCst, type ChipInfo } from "../ui/blockShell";
-import { getBlockUi } from "./blockUiState";
+import { createTransientBlockUi, getBlockUi } from "./blockUiState";
 import { noteBasenameFromPath, unnamedBlockOrdinals } from "../identity/blockLabel";
 import { copyOptionsFromSettings } from "../ui/copyPayload";
 import { isManagedPath } from "../wasm/bridge";
@@ -55,7 +55,11 @@ export function registerReadingRenderer(plugin: MicaPlugin): void {
 		}
 
 		// Share tab/collapse state with Live Preview via the same key.
-		const ui = id ? getBlockUi(plugin, id) : undefined;
+		const ui = id
+			? getBlockUi(plugin, id)
+			: located
+				? getBlockUi(plugin, `@${ctx.sourcePath}:${located.block.start}`, false)
+				: createTransientBlockUi();
 
 		try {
 			renderCst(parseBlock(source), el, {
