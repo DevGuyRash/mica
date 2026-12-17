@@ -201,7 +201,7 @@ class MicaWidget extends WidgetType {
 
 	/** Per-block UI state, kept on the plugin so it survives widget rebuilds. */
 	private blockUi(sourcePath: string): BlockUi {
-		return getBlockUi(this.plugin, this.id ?? `@${sourcePath}:${this.start}`);
+		return getBlockUi(this.plugin, this.id ?? `@${sourcePath}:${this.start}`, this.id !== null);
 	}
 
 	/** The block's CURRENT content from a live scan (never the cached copy). */
@@ -590,6 +590,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 			private scopeCursor: DockScopeCursorIndex | null = null;
 			private scopeCopy: HTMLButtonElement | null = null;
 			private scopePicker: HTMLButtonElement | null = null;
+			private scopeModal: DockScopePicker | null = null;
 			private responsiveActions: MountedResponsiveActionStrip | null = null;
 			private readonly sourceActionElements = new Map<DockActionId, HTMLButtonElement>();
 			private readonly onScroll = (): void => this.scheduleRender();
@@ -625,6 +626,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 				this.view.scrollDOM.removeEventListener("scroll", this.onScroll);
 				this.menu?.hide();
 				this.menu = null;
+				this.scopeModal?.close();
 				this.scopeController = null;
 				this.scopeRuntime = null;
 				this.scopeCursor = null;
@@ -675,6 +677,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 						this.generation++;
 						this.menu?.hide();
 						this.menu = null;
+						this.scopeModal?.close();
 					}
 					this.current = null;
 					this.dock.hidden = true;
@@ -689,6 +692,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 						this.generation++;
 						this.menu?.hide();
 						this.menu = null;
+						this.scopeModal?.close();
 					}
 					this.current = null;
 					this.dock.hidden = true;
@@ -715,6 +719,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 				this.menu = null;
 				this.responsiveActions?.destroy();
 				this.responsiveActions = null;
+				this.scopeModal?.close();
 				this.sourceActionElements.clear();
 				this.dock.empty();
 				this.buildControls(mode, info, block);
@@ -765,7 +770,19 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 						this.scopePicker.addEventListener("click", () => {
 							const controller = this.scopeController;
 							if (!controller) return;
-							new DockScopePicker(plugin.app, controller, () => this.copy(block, true)).open();
+							this.scopeModal?.close();
+							const picker = new DockScopePicker(
+								plugin.app,
+								controller,
+								(target) => {
+									if (this.scopeController === controller) this.copy(block, target);
+								},
+								() => {
+									if (this.scopeModal === picker) this.scopeModal = null;
+								},
+							);
+							this.scopeModal = picker;
+							picker.open();
 						});
 					}
 					const localHistory = blockEditHistory(this.view);
@@ -986,7 +1003,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 					group.hidden = true;
 			}
 
-			private copy(block: BlockView, wholeBlock = false): void {
+			private copy(block: BlockView, scope: "current" | "tab" | "tabs" | "block" = "current"): void {
 				const document = this.view.state.doc.toString();
 				const head = this.view.state.selection.main.head;
 				const blocks = scanBlocksView(document);
@@ -1004,9 +1021,10 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 				try {
 					const content = document.slice(current.content_start, current.content_end);
 					const runtime = buildDockRuntimeSource(content);
-					const resolved = wholeBlock
-						? runtime.index.byKey.get("block:")
-						: this.scopeController?.resolveIn(runtime.index)?.scope;
+					const resolved =
+						scope === "block"
+							? runtime.index.byKey.get("block:")
+							: this.scopeController?.resolveIn(runtime.index, scope)?.scope;
 					if (!resolved) {
 						new Notice("Mica: the selected copy scope changed or became ambiguous. Choose it again.");
 						return;
@@ -1019,7 +1037,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 					writeClipboardProjection(
 						target,
 						copyOptionsFromSettings(plugin.settings),
-						`${wholeBlock ? "Whole block" : (this.scopeController?.describe(resolved).label ?? "Scope")} copied.`,
+						`${scope === "block" ? "Whole block" : (this.scopeController?.describe(resolved).label ?? "Scope")} copied.`,
 					);
 				} catch {
 					new Notice("Mica: this block could not be parsed for copying.");
@@ -1034,7 +1052,11 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 						this.scopeRuntime = buildDockRuntimeSource(source);
 						this.scopeSource = source;
 						this.scopeCursor = new DockScopeCursorIndex(this.scopeRuntime.index);
-						const ui = getBlockUi(plugin, block.id ?? `@${info?.file?.path ?? ""}:${block.start}`);
+						const ui = getBlockUi(
+							plugin,
+							block.id ?? `@${info?.file?.path ?? ""}:${block.start}`,
+							Boolean(block.id),
+						);
 						this.scopeController = new DockTargetController(
 							this.scopeRuntime.index,
 							this.scopeRuntime.cst,

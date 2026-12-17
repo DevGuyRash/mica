@@ -1,23 +1,31 @@
-import { FuzzySuggestModal, setIcon, type App, type FuzzyMatch } from "obsidian";
+import { FuzzySuggestModal, Notice, setIcon, type App, type FuzzyMatch } from "obsidian";
 import type { DockTargetController } from "./dockScope";
 import type { VersionScope } from "./versionScopeCore";
 
 type PickerChoice =
 	| { kind: "resume"; label: string }
-	| { kind: "copy-block"; label: string }
+	| { kind: "copy"; label: string; target: "tab" | "tabs" | "block" }
 	| { kind: "scope"; label: string; scope: VersionScope };
 
 /** Searchable structural scope chooser. Selecting a scope pins it; the first
  * action restores contextual targeting without requiring a separate modal. */
 export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
+	private readonly openedScopeKey: string;
 	constructor(
 		app: App,
 		private readonly controller: DockTargetController,
-		private readonly copyBlock: () => void,
+		private readonly copy: (target: "tab" | "tabs" | "block") => void,
+		private readonly closeCallback: () => void,
 	) {
 		super(app);
 		const current = controller.current();
+		this.openedScopeKey = current.scope.key;
 		this.setPlaceholder(`Copy scope · ${reasonLabel(current.reason)} · ${current.label}`);
+	}
+
+	override onClose(): void {
+		super.onClose();
+		this.closeCallback();
 	}
 
 	getItems(): PickerChoice[] {
@@ -33,7 +41,13 @@ export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
 				label:
 					current.reason === "manual" ? "Return to whole-block manual target" : "Resume automatic targeting",
 			},
-			{ kind: "copy-block", label: "Copy whole block now" },
+			...(this.controller.ancestor("tab")
+				? [{ kind: "copy" as const, target: "tab" as const, label: "Copy this tab" }]
+				: []),
+			...(this.controller.ancestor("tabs")
+				? [{ kind: "copy" as const, target: "tabs" as const, label: "Copy tab group" }]
+				: []),
+			{ kind: "copy", target: "block", label: "Copy whole block" },
 			...scopes.sort((left, right) => {
 				if (left.kind !== "scope" || right.kind !== "scope") return 0;
 				return left.scope.start - right.scope.start || left.scope.end - right.scope.end;
@@ -54,10 +68,7 @@ export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
 		const item = match.item;
 		el.addClass("mica-dock-scope-suggestion");
 		const icon = el.createSpan({ cls: "mica-dock-scope-suggestion-icon" });
-		setIcon(
-			icon,
-			item.kind === "resume" ? "scan" : item.kind === "copy-block" ? "copy" : scopeIcon(item.scope.kind),
-		);
+		setIcon(icon, item.kind === "resume" ? "scan" : item.kind === "copy" ? "copy" : scopeIcon(item.scope.kind));
 		const copy = el.createDiv({ cls: "mica-dock-scope-suggestion-copy" });
 		copy.createDiv({ cls: "mica-dock-scope-suggestion-label", text: item.label });
 		if (item.kind === "scope")
@@ -69,8 +80,13 @@ export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
 
 	onChooseItem(item: PickerChoice): void {
 		if (item.kind === "resume") this.controller.resumeAutomatic();
-		else if (item.kind === "copy-block") this.copyBlock();
-		else this.controller.pin(item.scope.key);
+		else if (item.kind === "copy") {
+			if (item.target !== "block" && this.controller.current().scope.key !== this.openedScopeKey) {
+				new Notice("Mica: the selected copy scope changed. Open the chooser again.");
+				return;
+			}
+			this.copy(item.target);
+		} else this.controller.pin(item.scope.key);
 	}
 }
 

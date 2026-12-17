@@ -53,6 +53,7 @@ import {
 	compactDockTargetLabel,
 	copyTargetForScope,
 	dockCopyTargetDescription,
+	isDockDraftAncestor,
 	DockTargetController,
 	type DockDraftOverlay,
 } from "./dockScope";
@@ -696,7 +697,7 @@ export function renderCst(cst: Cst, el: HTMLElement, ctx: RenderCtx): void {
 	renderNodes(cst.children, body, ctx, [], { insert: rootInsert, autoOpen });
 	ctx.buildingCombineIndex = false;
 	ctx.rebuildCombineIndex();
-	if (ctx.chip) {
+	if (ctx.chip || (!ctx.inspection && ctx.ui && (ctx.longBlockControls ?? "contextual") !== "off")) {
 		const footer = renderFooter(el, ctx, ctx.chip);
 		if (!ctx.inspection) mountLongBlockStatus(cst, el, header, footer, ctx);
 	}
@@ -2966,6 +2967,14 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		}
 		active = k;
 		ctx.ui?.active.set(pk, k);
+		const path = btns[k]?.dataset.micaTab;
+		if (path)
+			btns[k].dispatchEvent(
+				new CustomEvent("mica-dock-selection", {
+					bubbles: true,
+					detail: `tab:${path.replaceAll(",", ".")}`,
+				}),
+			);
 		if (!ctx.buildingCombineIndex) ctx.rebuildCombineIndex?.();
 		if (focus) btns[k]?.focus({ preventScroll: true });
 		revealTabButton(nav, btns[k]);
@@ -4259,10 +4268,11 @@ interface FooterMount {
 	cluster: HTMLElement;
 }
 
-function renderFooter(root: HTMLElement, ctx: RenderCtx, chip: ChipInfo): FooterMount {
+function renderFooter(root: HTMLElement, ctx: RenderCtx, chip?: ChipInfo): FooterMount {
 	const bar = root.createDiv({ cls: "mica-footer" });
 	const slot = bar.createDiv({ cls: "mica-long-footer-slot" });
 	const cluster = slot.createDiv({ cls: "mica-status-cluster" });
+	if (!chip) return { bar, slot, cluster };
 	const p = chip.plugin;
 
 	if (!p.settings.autoSnapshotEnabled) {
@@ -4418,7 +4428,7 @@ function mountLongBlockStatus(
 	};
 	ctx.component.register(() => editorPortal?.remove());
 	const committedSource = (): string => ctx.preImage?.() ?? serializeCst(cst);
-	const currentSource = (): string => {
+	const currentSource = (committed: string): string => {
 		const draft = ctx.ui?.draft;
 		const overlay: DockDraftOverlay | null =
 			draft?.path && draft.start !== undefined && draft.end !== undefined
@@ -4430,9 +4440,10 @@ function mountLongBlockStatus(
 						text: draft.text,
 					}
 				: null;
-		return sourceWithDraft(committedSource(), overlay);
+		return sourceWithDraft(committed, overlay);
 	};
-	const initial = buildDockRuntimeSource(currentSource());
+	const initialCommitted = committedSource();
+	const initial = buildDockRuntimeSource(currentSource(initialCommitted));
 	const controller = new DockTargetController(
 		initial.index,
 		initial.cst,
@@ -4446,8 +4457,10 @@ function mountLongBlockStatus(
 				}
 			: undefined,
 	);
-	const copyResolved = (wholeBlock = false): void => {
-		const source = currentSource();
+	const copyResolved = (targetKind: "current" | "tab" | "tabs" | "block" = "current"): void => {
+		const committed = committedSource();
+		const source = currentSource(committed);
+		const draftPath = committed === initialCommitted && source !== committed ? ctx.ui?.draft?.path : undefined;
 		let runtime;
 		try {
 			runtime = buildDockRuntimeSource(source);
@@ -4455,7 +4468,14 @@ function mountLongBlockStatus(
 			new Notice("Mica: this block could not be parsed for copying.");
 			return;
 		}
-		const scope = wholeBlock ? runtime.index.byKey.get("block:") : controller.resolveIn(runtime.index)?.scope;
+		const scope =
+			targetKind === "block"
+				? runtime.index.byKey.get("block:")
+				: controller.resolveIn(
+						runtime.index,
+						targetKind,
+						draftPath ? (target) => isDockDraftAncestor(target, draftPath) : undefined,
+					)?.scope;
 		if (!scope) {
 			new Notice("Mica: the selected copy scope changed or became ambiguous. Choose it again.");
 			return;
@@ -4469,7 +4489,7 @@ function mountLongBlockStatus(
 		writeClipboardProjection(
 			target,
 			ctx.copyOptions?.() ?? DEFAULT_COPY_OPTIONS,
-			`${wholeBlock ? "Whole block" : described.label} copied.`,
+			`${targetKind === "block" ? "Whole block" : described.label} copied.`,
 		);
 	};
 	const travel = createDiv();
@@ -4486,6 +4506,7 @@ function mountLongBlockStatus(
 	});
 	name.setAttribute("title", name.textContent ?? "");
 	const scopeGroup = travel.createDiv({ cls: "mica-long-copy-scope" });
+	travel.toggleClass("mica-scope-dock", (ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT).includes("copy"));
 	scopeGroup.dataset.micaDockGroup = "copy";
 	const copy = iconButton(scopeGroup, "mica-head-btn mica-long-copy", "copy", "Copy current scope");
 	copy.dataset.micaDockAction = "copy";
@@ -4495,13 +4516,35 @@ function mountLongBlockStatus(
 	});
 	const scope = scopeGroup.createEl("button", {
 		cls: "clickable-icon mica-long-scope",
-		attr: { type: "button", "aria-label": "Choose clipboard scope" },
+		attr: {
+			type: "button",
+			"aria-label": "Choose clipboard scope",
+			"aria-haspopup": "dialog",
+			"aria-expanded": "false",
+		},
 	});
-	scope.createSpan({ cls: "mica-long-scope-text" });
+	const breadcrumbText = scope.createSpan({ cls: "mica-long-scope-text" });
+	const breadcrumbParent = breadcrumbText.createSpan({ cls: "mica-scope-parent" });
+	const breadcrumbLeaf = breadcrumbText.createSpan({ cls: "mica-scope-leaf" });
 	setIcon(scope.createSpan({ cls: "mica-long-scope-chevron" }), "chevron-down");
+	let openScopePicker: DockScopePicker | null = null;
+	ctx.component.register(() => {
+		const picker = openScopePicker;
+		openScopePicker = null;
+		picker?.close();
+	});
 	scope.addEventListener("click", (event) => {
 		event.stopPropagation();
-		new DockScopePicker(ctx.app, controller, () => copyResolved(true)).open();
+		openScopePicker?.close();
+		const picker = new DockScopePicker(ctx.app, controller, copyResolved, () => {
+			if (openScopePicker !== picker) return;
+			openScopePicker = null;
+			scope.setAttribute("aria-expanded", "false");
+			if (scope.isConnected && scope.getClientRects().length) scope.focus({ preventScroll: true });
+		});
+		openScopePicker = picker;
+		scope.setAttribute("aria-expanded", "true");
+		picker.open();
 	});
 	const unsubscribeTarget = controller.subscribe((target) => {
 		const reason =
@@ -4516,11 +4559,23 @@ function mountLongBlockStatus(
 							: "Whole block";
 		const compact = compactDockTargetLabel(target);
 		const description = dockCopyTargetDescription(target);
-		scope.querySelector<HTMLElement>(".mica-long-scope-text")?.setText(compact);
-		scope.setAttribute("aria-label", `Change copy target. ${reason}: ${description}`);
-		scope.title = `${reason} copy target · ${target.breadcrumb.join(" › ")}`;
-		copy.setAttribute("aria-label", `Copy ${description}`);
-		copy.title = `Copy ${target.breadcrumb.join(" › ")}`;
+		const note = ctx.blockNamePresentation?.noteBasename;
+		const block = name.textContent ?? "";
+		const breadcrumb =
+			[
+				...(note && note !== block ? [note] : []),
+				block,
+				...target.breadcrumb.slice(target.scope.kind === "block" ? 0 : 1),
+			]
+				.filter(Boolean)
+				.join(" › ") || compact;
+		const cut = breadcrumb.lastIndexOf(" › ");
+		breadcrumbParent.setText(cut >= 0 ? breadcrumb.slice(0, cut + 3) : "");
+		breadcrumbLeaf.setText(cut >= 0 ? breadcrumb.slice(cut + 3) : breadcrumb);
+		scope.setAttribute("aria-label", `Change copy target. ${reason}: ${description} in ${block}`);
+		scope.title = `${reason} copy target · ${breadcrumb}`;
+		copy.setAttribute("aria-label", `Copy ${description} in ${block}`);
+		copy.title = `Copy ${breadcrumb}`;
 		scopeGroup.dataset.micaDockTargetReason = target.reason;
 		scopeGroup.dataset.micaDockTargetKind = target.scope.kind;
 	});
@@ -4559,7 +4614,11 @@ function mountLongBlockStatus(
 	jumpOnlyTop.addEventListener("click", () => scrollLongBlock(root, "top"));
 	jumpOnlyBottom.addEventListener("click", () => scrollLongBlock(root, "bottom"));
 
-	const layout = new Set(ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT);
+	const actionLayout = ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT;
+	const layout = new Set(actionLayout);
+	const defaults =
+		actionLayout.length === DEFAULT_DOCK_ACTION_LAYOUT.length &&
+		actionLayout.every((id, index) => id === DEFAULT_DOCK_ACTION_LAYOUT[index]);
 	const optionalActions = new Map<DockActionId, HTMLElement>();
 	for (const element of travel.querySelectorAll<HTMLElement>("[data-mica-dock-action]")) {
 		const id = element.dataset.micaDockAction as DockActionId | undefined;
@@ -4612,7 +4671,7 @@ function mountLongBlockStatus(
 	const responsiveActions = mountResponsiveActionStrip(
 		responsiveHost,
 		() =>
-			(ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT)
+			actionLayout
 				.filter((id) => id !== "copy" && id !== "history")
 				.map((id, index): ActionSpec | null => {
 					const element = optionalActions.get(id);
@@ -4622,7 +4681,8 @@ function mountLongBlockStatus(
 						id,
 						label: element.getAttribute("aria-label") ?? definition.label,
 						icon: definition.icon,
-						directPriority: Math.min(4, index) as 0 | 1 | 2 | 3 | 4,
+						directPriority: defaults && id === "all-tabs" ? 0 : (Math.min(4, index) as 0 | 1 | 2 | 3 | 4),
+						overflowOnly: defaults && (id === "undo" || id === "redo" || id === "revert"),
 						danger: id === "revert",
 						disabled: element.instanceOf(HTMLButtonElement) ? element.disabled : false,
 						run: () => element.click(),
@@ -4651,34 +4711,23 @@ function mountLongBlockStatus(
 	const refreshResponsiveActions = (): void => responsiveActions.refresh();
 	root.addEventListener("mica-dock-status-change", refreshResponsiveActions);
 	ctx.component.register(() => root.removeEventListener("mica-dock-status-change", refreshResponsiveActions));
-	const updateAutomaticTarget = (viewport: { top: number; bottom: number; height: number }): void => {
-		if ((ctx.dockCopyTargetMode ?? "contextual") !== "contextual" || ctx.ui?.dockPinnedScope) return;
-		const rect = root.getBoundingClientRect();
-		const x = Math.max(rect.left + 1, Math.min(rect.right - 1, rect.left + rect.width / 2));
-		const y = Math.max(rect.top + 1, Math.min(rect.bottom - 1, viewport.top + viewport.height * 0.35));
-		const owner = document
-			.elementsFromPoint(x, y)
-			.map((element) => element.closest<HTMLElement>("[data-mica-dock-scope]"))
-			.find((element): element is HTMLElement => Boolean(element && root.contains(element)));
-		controller.setAutomatic(owner?.dataset.micaDockScope ?? "block:");
+	// Scope is deliberate, not based on whatever crossed a scrolling band.
+	const onSelection = (event: Event): void => {
+		const target = event.target as HTMLElement | null;
+		if (target?.closest(".mica") !== root) return;
+		controller.setSelected((event as CustomEvent<string>).detail);
 	};
 	const onFocusIn = (event: FocusEvent): void => {
-		const key = (event.target as HTMLElement | null)?.closest<HTMLElement>("[data-mica-dock-scope]")?.dataset
-			.micaDockScope;
-		controller.setFocused(key ?? null);
+		const target = event.target as HTMLElement | null;
+		if (target?.closest(".mica") !== root) return;
+		const key = target.closest<HTMLElement>("[data-mica-dock-scope]")?.dataset.micaDockScope;
+		if (key) controller.setSelected(key);
 	};
-	const onFocusOut = (): void => {
-		window.setTimeout(() => {
-			const active = document.activeElement as HTMLElement | null;
-			if (active && root.contains(active)) return;
-			controller.setFocused(null);
-		}, 0);
-	};
+	root.addEventListener("mica-dock-selection", onSelection);
 	root.addEventListener("focusin", onFocusIn);
-	root.addEventListener("focusout", onFocusOut);
 	ctx.component.register(() => {
+		root.removeEventListener("mica-dock-selection", onSelection);
 		root.removeEventListener("focusin", onFocusIn);
-		root.removeEventListener("focusout", onFocusOut);
 	});
 
 	const applyDockLayout = (placement: LongBlockPlacement): void => {
@@ -4718,7 +4767,7 @@ function mountLongBlockStatus(
 		else if (placement === "top" && headerSlot) headerSlot.appendChild(travel);
 		else dock.appendChild(travel);
 	};
-	mountLongBlockObserver(root, header, footer.bar, mode, ctx.component, place, updateAutomaticTarget);
+	mountLongBlockObserver(root, header, footer.bar, mode, ctx.component, place);
 }
 
 function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, revert: HTMLButtonElement): void {

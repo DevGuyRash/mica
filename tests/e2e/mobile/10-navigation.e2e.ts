@@ -174,6 +174,12 @@ describe("Touch qualification: startup and navigation", function () {
 		const previous = await setLayout("menu-only");
 		try {
 			await seedAndOpenNote(file, source, { overwriteExisting: true });
+			const activeTabMenu = $(block + ' .mica-tab-chip button[aria-label="Tab actions"]');
+			await tap(activeTabMenu, "Visible active tab actions");
+			await tapMenuItem("Rename");
+			await $(block + " .mica-rename").waitForDisplayed();
+			await browser.keys("Escape");
+			await $(block + " .mica-rename").waitForExist({ reverse: true });
 			const group = block + " .mica-tab-nav-sticky";
 			const more = $(group + ' button[aria-label="Tab group actions"][data-mica-overflow-actions~="copy-tabs"]');
 			await more.waitForDisplayed();
@@ -213,57 +219,89 @@ describe("Touch qualification: startup and navigation", function () {
 		}
 	});
 
-	it("opens All tabs from the traveling Reading dock with true touch", async function () {
-		const note = "Mobile traveling tabs in Reading.md";
-		const marker = '[data-mobile-qualification="reading-dock-tabs"]';
-		const source = [
-			"---",
-			`mica-id: "${crypto.randomUUID()}"`,
-			"---",
-			"",
-			"```mica id=touch-reading-dock-tabs",
-			"tab: Start",
-			...Array.from({ length: 60 }, (_, index) => [":::section", `Reading section ${index}.`, ":::"]).flat(),
-			"",
-			"tab: Finish",
-			"Arrived at the final tab.",
-			"```",
-		].join("\n");
-		await seedAndOpenNote(note, source, { mode: "preview", overwriteExisting: true });
-		await browser.waitUntil(() =>
-			browser.executeObsidian(({ app, obsidian }, filename) => {
-				const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
-				if (view?.file?.path !== filename || view.getMode() !== "preview") return false;
-				const card = view.containerEl.querySelector<HTMLElement>(".markdown-reading-view .mica");
-				const pane = card?.closest<HTMLElement>(".markdown-preview-view");
-				if (!card || !pane || card.clientHeight < 1600) return false;
-				card.dataset.mobileQualification = "reading-dock-tabs";
-				pane.scrollTop += card.getBoundingClientRect().top - pane.getBoundingClientRect().top + 900;
-				pane.dispatchEvent(new Event("scroll"));
-				return true;
-			}, note),
-		);
-		const dock = marker + " .mica-long-dock .mica-long-travel:not(.is-jumps-only)";
-		const direct = $(dock + ' [data-mica-action="all-tabs"]');
-		const more = $(dock + ' [data-mica-responsive-role="overflow"]');
-		await browser.waitUntil(
-			async () =>
-				(await $(marker).getAttribute("data-mica-long-placement")) === "middle" &&
-				((await direct.isDisplayed()) || (await more.isDisplayed())),
-		);
-		if (await direct.isDisplayed()) await tap(await direct, "Reading dock All tabs");
-		else {
-			expect((await more.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain("all-tabs");
-			await tap(await more, "Reading dock actions");
-			await tapMenuItem("All tabs");
-		}
-		await tap(await $('.mica-tab-picker [data-position="2"]'), "Finish tab");
-		await $(".mica-tab-picker").waitForExist({ reverse: true });
-		await browser.waitUntil(async () =>
-			(await $(marker + " .mica-tab-panel.is-active").getText()).includes("Arrived at the final tab."),
-		);
-		expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), note)).toBe(source);
-	});
+	for (const identified of [true, false]) {
+		it(`opens All tabs from an ${identified ? "identified" : "identity-free"} traveling Reading dock with true touch`, async function () {
+			const setAutoIds = (value: boolean) =>
+				browser.executeObsidian(({ app }, enabled) => {
+					const host = app as unknown as {
+						plugins: { getPlugin(id: string): { settings: { autoAddIds: boolean } } };
+					};
+					const settings = host.plugins.getPlugin("mica").settings;
+					const previous = settings.autoAddIds;
+					settings.autoAddIds = enabled;
+					return previous;
+				}, value);
+			// Prevent the independent file-change identity engine from preparing this synthetic anonymous fixture.
+			const previousAutoIds = await setAutoIds(false);
+			try {
+				const note = `Mobile traveling tabs in Reading ${identified}.md`;
+				const marker = '[data-mobile-qualification="reading-dock-tabs"]';
+				const source = [
+					"---",
+					`mica-id: "${crypto.randomUUID()}"`,
+					"---",
+					"",
+					identified ? "```mica id=touch-reading-dock-tabs" : "```mica",
+					"tab: Start",
+					...Array.from({ length: 60 }, (_, index) => [
+						":::section",
+						`Reading section ${index}.`,
+						":::",
+					]).flat(),
+					"",
+					"tab: Finish",
+					":::tabs Detail",
+					":::tab Open",
+					"An unselected nested tab.",
+					":::",
+					":::tab Destination",
+					"Arrived at the final tab.",
+					":::",
+					":::",
+					"```",
+				].join("\n");
+				await seedAndOpenNote(note, source, { mode: "preview", overwriteExisting: true });
+				await browser.waitUntil(() =>
+					browser.executeObsidian(({ app, obsidian }, filename) => {
+						const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+						if (view?.file?.path !== filename || view.getMode() !== "preview") return false;
+						const card = view.containerEl.querySelector<HTMLElement>(".markdown-reading-view .mica");
+						const pane = card?.closest<HTMLElement>(".markdown-preview-view");
+						if (!card || !pane || card.clientHeight < 1600) return false;
+						card.dataset.mobileQualification = "reading-dock-tabs";
+						pane.scrollTop += card.getBoundingClientRect().top - pane.getBoundingClientRect().top + 900;
+						pane.dispatchEvent(new Event("scroll"));
+						return true;
+					}, note),
+				);
+				const dock = marker + " .mica-long-dock .mica-long-travel:not(.is-jumps-only)";
+				if (!identified) expect(await $(dock + ' [data-mica-dock-action="history"]').isExisting()).toBe(false);
+				const direct = $(dock + ' [data-mica-action="all-tabs"]');
+				const more = $(dock + ' [data-mica-responsive-role="overflow"]');
+				await browser.waitUntil(
+					async () =>
+						(await $(marker).getAttribute("data-mica-long-placement")) === "middle" &&
+						((await direct.isDisplayed()) || (await more.isDisplayed())),
+				);
+				if (await direct.isDisplayed()) await tap(await direct, "Reading dock All tabs");
+				else {
+					expect((await more.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain("all-tabs");
+					await tap(await more, "Reading dock actions");
+					await tapMenuItem("All tabs");
+				}
+				await tap(await $('.mica-tab-picker [data-position="4"]'), "Nested destination");
+				await $(".mica-tab-picker").waitForExist({ reverse: true });
+				await browser.waitUntil(async () =>
+					(await $(marker + " .mica-tab-panel.is-active").getText()).includes("Arrived at the final tab."),
+				);
+				expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), note)).toBe(
+					source,
+				);
+			} finally {
+				await setAutoIds(previousAutoIds);
+			}
+		});
+	}
 
 	it("keeps the sticky Navigator reachable around native phone chrome", async function () {
 		await exerciseTravelingNavigator("direct-touch");

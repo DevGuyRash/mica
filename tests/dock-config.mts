@@ -5,6 +5,7 @@ import {
 	compactDockTargetLabel,
 	copyTargetForScope,
 	dockCopyTargetDescription,
+	isDockDraftAncestor,
 	DockScopeCursorIndex,
 	DockTargetController,
 } from "../src/ui/dockScope.ts";
@@ -68,6 +69,22 @@ controller.setAutomatic(leftText.key);
 assert.equal(controller.current().scope.key, firstTab.key);
 assert.equal(compactDockTargetLabel(controller.current()), "First");
 assert.equal(dockCopyTargetDescription(controller.current()), "tab “First”");
+const explicit = new DockTargetController(index, cst, () => "contextual");
+const secondTab = index.scopes.find((scope) => scope.kind === "tab" && scope.siblingOrdinal === 1)!;
+explicit.setSelected(secondTab.key);
+assert.equal(explicit.current().scope.key, secondTab.key);
+assert.equal(explicit.resolveIn(index, "tabs")?.scope.kind, "tabs");
+const reversed: Cst = {
+	children: [container("tabs", "", [...(tabsNode as Extract<MicaNode, { kind: "container" }>).children].reverse())],
+};
+const reversedIndex = buildScopeIndexFromCst(reversed.children.map(serialize).join(""), reversed);
+assert.equal(
+	explicit.resolveIn(reversedIndex, "tab")?.scope.label,
+	secondTab.label,
+	"an explicit scope follows an exact relocated tab, not its old ordinal",
+);
+assert.notEqual(explicit.resolveIn(reversedIndex, "tab")?.scope.key, secondTab.key);
+
 controller.setFocused(leftText.key);
 assert.equal(controller.current().scope.key, leftText.key, "focus may descend beneath a tab boundary");
 controller.pin(leftCell.key);
@@ -92,3 +109,47 @@ const copiedText = copyTargetForScope(cst, source, leftText);
 assert.deepEqual(copiedText, { text: "left\n" });
 
 console.log("dock configuration and scope contracts passed");
+
+// A copied sibling must not win merely by retaining the pre-draft fingerprint.
+const duplicateTabs = (second: string): Cst => ({
+	children: [
+		container("tabs", "References", [
+			container("tab", "Notes", [leaf("Same body\n")]),
+			container("tab", "Notes", [leaf(second)]),
+		]),
+	],
+});
+const duplicateBefore = duplicateTabs("Same body\n");
+const duplicateAfter = duplicateTabs("Second tab draft\n");
+const indexed = (tree: Cst) => buildScopeIndexFromCst(tree.children.map(serialize).join(""), tree);
+const duplicateStartIndex = indexed(duplicateBefore);
+const duplicateEndIndex = indexed(duplicateAfter);
+const duplicateController = new DockTargetController(duplicateStartIndex, duplicateBefore, () => "contextual");
+const duplicateSecond = duplicateStartIndex.scopes.find((scope) => scope.kind === "tab" && scope.siblingOrdinal === 1)!;
+duplicateController.setSelected(duplicateSecond.key);
+assert.equal(duplicateController.resolveIn(duplicateEndIndex, "tab"), null);
+const provenSecond = duplicateController.resolveIn(duplicateEndIndex, "tab", (scope) =>
+	isDockDraftAncestor(scope, duplicateSecond.path),
+);
+assert.equal(provenSecond?.scope.siblingOrdinal, 1);
+assert.equal(isDockDraftAncestor(duplicateSecond, [...duplicateSecond.path, 2, 1]), true);
+assert.equal(isDockDraftAncestor(duplicateSecond, [0, 0]), false);
+assert.equal(isDockDraftAncestor(duplicateController.ancestor("tabs")!, [...duplicateSecond.path, 2, 1]), true);
+
+assert.equal(
+	duplicateEndIndex.source.slice(provenSecond?.scope.start, provenSecond?.scope.end).includes("Second tab draft"),
+	true,
+);
+const differentSameName: Cst = {
+	children: [
+		container("tabs", "References", [
+			container("tab", "Notes", [leaf("Second tab draft\n")]),
+			container("tab", "Notes", [leaf("Same body\n")]),
+		]),
+	],
+};
+const distinctController = new DockTargetController(duplicateEndIndex, duplicateAfter, () => "contextual");
+const distinctScope = duplicateEndIndex.scopes.find((scope) => scope.kind === "tab" && scope.siblingOrdinal === 1)!;
+distinctController.setSelected(distinctScope.key);
+const distinctAfterMove = distinctController.resolveIn(indexed(differentSameName), "tab");
+assert.equal(distinctAfterMove?.scope.siblingOrdinal, 0, "equal labels must not supersede exact moved content");
