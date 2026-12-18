@@ -401,7 +401,7 @@ body[data-mica-density="compact"],
 	overflow-y: auto;
 	min-height: 0;
 }
-.mica-tab-nav[data-axis="y"] > .mica-tab-chip > button.mica-tab-btn {
+.mica-tab-nav[data-axis="y"] .mica-tab-chip > button.mica-tab-btn {
 	width: 100%;
 	margin: 0;
 	border-radius: var(--mica-ctrl-radius);
@@ -409,7 +409,7 @@ body[data-mica-density="compact"],
 	padding-block: 5px;
 	padding-inline: 6px var(--mica-tab-menu-room, 6px);
 }
-.mica-tab-nav[data-axis="y"] .mica-tab-btn::before {
+.mica-tab-nav[data-axis="y"] .mica-tab-btn[data-position]::before {
 	content: attr(data-position);
 	flex: 0 0 2ch;
 	text-align: end;
@@ -4237,7 +4237,7 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	}
 	.mica-tab-index.clickable-icon:not([hidden]),
 	.mica-tab-switcher.clickable-icon,
-	.mica-tab-nav[data-axis="y"] > .mica-tab-chip > button.mica-tab-btn {
+	.mica-tab-nav[data-axis="y"] .mica-tab-chip > button.mica-tab-btn {
 		min-height: 40px;
 		min-width: 40px;
 	}
@@ -5292,6 +5292,7 @@ button.mica-vrow-gap:hover {
 .mica-block-primary-actions[hidden],
 .mica-block-primary-actions [hidden],
 .mica-side-nested[hidden],
+.mica-side-nested [hidden],
 .mica-tab-switcher[hidden] {
 	display: none;
 }
@@ -5315,69 +5316,32 @@ button.mica-vrow-gap:hover {
 	transform: rotate(90deg);
 }
 
-.mica-side-index > .mica-tab-nav-outer > .mica-tab-nav > .mica-tab-chip.has-mica-side-disclosure > .mica-tab-btn {
+.mica-tab-nav[data-axis="y"] .mica-tab-chip.has-mica-side-disclosure > .mica-tab-btn {
 	padding-inline-start: 26px;
 }
 
+/* The hierarchy uses the same chips as the owning tabs; only indent the lists. */
 .mica-side-nested,
 .mica-side-nested ul {
 	list-style: none;
 	margin: 0;
 	padding-inline-start: 12px;
-	border-inline-start: 1px solid var(--nav-indentation-guide-color, var(--mica-border));
 }
 
 .mica-side-nested {
-	margin-inline-start: 13px;
 	flex: none;
-	font-size: var(--font-ui-smaller);
 }
 
-.mica-side-nested li {
-	position: relative;
-}
-
-.mica-side-nested li::before {
-	content: "";
-	position: absolute;
-	inset-inline-start: -12px;
-	inset-block-start: 14px;
-	inline-size: 8px;
-	border-block-start: 1px solid var(--nav-indentation-guide-color, var(--mica-border));
-	pointer-events: none;
-}
-
-.mica-side-nested-tab[aria-current="true"] {
-	background: var(--nav-item-background-active, var(--background-modifier-hover));
-	color: var(--nav-item-color-active, var(--text-normal));
-}
-
-.mica-side-nested summary {
-	padding-block: 4px;
-	cursor: pointer;
-	overflow-wrap: anywhere;
-}
-
-.mica-side-nested-tab {
-	display: inline-flex;
-	justify-content: start;
-	text-align: start;
-	white-space: normal;
-	overflow-wrap: anywhere;
-	max-inline-size: 100%;
-	min-block-size: 28px;
+.mica-side-nested .mica-tab-btn {
+	min-inline-size: 0;
 }
 
 @media (pointer: coarse) {
-	.mica-side-nested summary,
-	.mica-side-nested-tab,
 	.mica-side-disclosure {
 		min-block-size: 40px;
-	}
-	.mica-side-disclosure {
 		min-inline-size: 40px;
 	}
-	.mica-side-index > .mica-tab-nav-outer > .mica-tab-nav > .mica-tab-chip.has-mica-side-disclosure > .mica-tab-btn {
+	.mica-tab-nav[data-axis="y"] .mica-tab-chip.has-mica-side-disclosure > .mica-tab-btn {
 		padding-inline-start: 42px;
 	}
 }

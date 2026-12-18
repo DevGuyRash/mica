@@ -2915,6 +2915,69 @@ function renderLogicalSection(node: Container, el: HTMLElement, ctx: RenderCtx, 
 // A group can appear simultaneously in the note, a split and its history inspector.
 let tabGroupSerial = 0;
 
+function mountTabChip(
+	parent: HTMLElement,
+	ctx: RenderCtx,
+	title: string,
+	attr: Record<string, string>,
+	options: { icon?: string | null; grip?: boolean } = {},
+) {
+	const chip = parent.createDiv({ cls: "mica-tab-chip" });
+	const button = chip.createEl("button", { cls: "clickable-icon mica-tab-btn", attr: { type: "button", ...attr } });
+	if (options.grip)
+		setIcon(
+			button.createSpan({ cls: "mica-tab-grip", attr: { "aria-hidden": "true", title: "Drag to reorder" } }),
+			"grip-vertical",
+		);
+	if (options.icon)
+		setMicaIcon(
+			button.createSpan({ cls: "mica-tab-icon" }),
+			options.icon,
+			ctx.chip?.plugin.settings.enabledIconPacks ?? [],
+		);
+	button.createSpan({ cls: "mica-tab-title", text: title, attr: { dir: "auto" } });
+	return { chip, button };
+}
+
+function tabCopyControl(tab: Container, path: number[], title: string): CopyControl {
+	return {
+		kind: "tab",
+		label: `Copy tab “${title}” contents`,
+		notice: "Tab copied.",
+		path,
+		target: { nodes: [tab] },
+	};
+}
+
+function mountTabMenu(
+	ctx: RenderCtx,
+	chip: HTMLElement,
+	button: HTMLButtonElement,
+	actions: () => readonly ActionSpec[],
+) {
+	chip.addClass("mica-chip-copyable");
+	const menu = entityMenu(chip, ctx, actions, "Tab actions", "mica-chip-menu", {
+		menuOnly: true,
+		className: ctx.showTabActionMenuOnHover === false ? "mica-tab-menu-hidden" : "mica-tab-menu-hover",
+	});
+	if (!menu) return;
+	const launcher = menu.element.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]');
+	launcher?.setAttribute("tabindex", "-1");
+	button.setAttribute("aria-keyshortcuts", "Shift+F10");
+	button.addEventListener("keydown", (event) => {
+		if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
+		event.preventDefault();
+		event.stopPropagation();
+		launcher?.click();
+	});
+	chip.addEventListener("contextmenu", (event) => {
+		if (chip.querySelector(".mica-rename")) return;
+		event.preventDefault();
+		event.stopPropagation();
+		menu.openContext(event, button);
+	});
+}
+
 function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: number[]): void {
 	const wrap = el.createDiv({ cls: "mica-tabs" });
 	markInspectable(wrap, ctx, `tabs:${path.join(".")}`);
@@ -2998,71 +3061,29 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	tabs.forEach((x, k) => {
 		const tab = x.c as Container;
 		const [display] = splitTitleAttrs(tab.title);
-		const icon = titleAttr(tab.title, "icon");
-		const chip = nav.createDiv({ cls: "mica-tab-chip" });
-		markInspectable(chip, ctx, `tab:${[...path, x.idx].join(".")}`);
-		chip.addClass("mica-chip-copyable");
-		chip.setAttribute("data-mica-idx", String(x.idx));
+		const title = display || `Tab ${k + 1}`;
 		const id = groupId + "-" + k;
-		const btn = chip.createEl("button", {
-			cls: "clickable-icon mica-tab-btn",
-			attr: {
-				type: "button",
+		const fullPath = [...path, x.idx];
+		const { chip, button: btn } = mountTabChip(
+			nav,
+			ctx,
+			title,
+			{
 				role: "tab",
 				id,
 				"aria-controls": id + "-panel",
-				"data-mica-tab": [...path, x.idx].join(","),
+				"data-mica-tab": fullPath.join(","),
 				"data-position": String(k + 1),
 			},
-		});
-		if (ctx.editable)
-			setIcon(
-				btn.createSpan({ cls: "mica-tab-grip", attr: { "aria-hidden": "true", title: "Drag to reorder" } }),
-				"grip-vertical",
-			);
-		if (icon)
-			setMicaIcon(
-				btn.createSpan({ cls: "mica-tab-icon" }),
-				icon,
-				ctx.chip?.plugin.settings.enabledIconPacks ?? [],
-			);
-		const title = display || `Tab ${k + 1}`;
+			{ icon: titleAttr(tab.title, "icon"), grip: Boolean(ctx.editable) },
+		);
+		markInspectable(chip, ctx, `tab:${fullPath.join(".")}`);
+		chip.setAttribute("data-mica-idx", String(x.idx));
 		labels.push({ title });
-		btn.createSpan({ cls: "mica-tab-title", text: title, attr: { dir: "auto" } });
 		btn.addEventListener("click", () => activate(k));
-		const tabCopy: CopyControl = {
-			kind: "tab",
-			label: `Copy tab “${display || `Tab ${k + 1}`}” contents`,
-			notice: "Tab copied.",
-			path: [...path, x.idx],
-			target: { nodes: [tab] },
-		};
+		const tabCopy = tabCopyControl(tab, fullPath, title);
 		tabCopies.push(tabCopy);
-		const actions = () => tabActions(ctx, path, x.idx, display, tab.title, chip, btn, tabCopy);
-		const tabMenu = entityMenu(chip, ctx, actions, "Tab actions", "mica-chip-menu", {
-			menuOnly: true,
-			className: ctx.showTabActionMenuOnHover === false ? "mica-tab-menu-hidden" : "mica-tab-menu-hover",
-		});
-		// Keep one Tab stop per tablist. The active tab owns its context menu.
-		if (tabMenu) {
-			tabMenu.element
-				.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')
-				?.setAttribute("tabindex", "-1");
-			btn.setAttribute("aria-keyshortcuts", "Shift+F10");
-			btn.addEventListener("keydown", (event) => {
-				if (event.key !== "ContextMenu" && !(event.shiftKey && event.key === "F10")) return;
-				event.preventDefault();
-				event.stopPropagation();
-				tabMenu.element.querySelector<HTMLButtonElement>('[data-mica-responsive-role="overflow"]')?.click();
-			});
-			chip.addEventListener("contextmenu", (event) => {
-				// A rename input still owns its native text context menu.
-				if (chip.querySelector(".mica-rename")) return;
-				event.preventDefault();
-				event.stopPropagation();
-				tabMenu.openContext(event, btn);
-			});
-		}
+		mountTabMenu(ctx, chip, btn, () => tabActions(ctx, path, x.idx, display, tab.title, chip, btn, tabCopy));
 
 		if (ctx.editable) {
 			chip.addClass("mica-chip-editable");
@@ -3143,7 +3164,46 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 											btns,
 											block,
 											overrides,
-											(path, kind) => revealNode(ctx, block, { path, kind }),
+											(parent, { title, path: childPath, choice }) => {
+												const tab = choice ? nodeAtPath(ctx.rootNodes ?? [], childPath) : null;
+												const { chip, button } = mountTabChip(
+													parent,
+													ctx,
+													title,
+													choice?.context
+														? { "aria-label": `${title}, ${choice.context}` }
+														: {},
+													{
+														icon:
+															tab?.kind === "container"
+																? titleAttr(tab.title, "icon")
+																: undefined,
+													},
+												);
+												button.addEventListener("click", () =>
+													revealNode(ctx, block, {
+														path: childPath,
+														kind: choice ? "tab" : "tabs",
+													}),
+												);
+												if (tab?.kind === "container" && tab.name === "tab") {
+													const [authored] = splitTitleAttrs(tab.title);
+													const copy = tabCopyControl(tab, childPath, title);
+													mountTabMenu(ctx, chip, button, () =>
+														tabActions(
+															ctx,
+															childPath.slice(0, -1),
+															childPath[childPath.length - 1],
+															authored,
+															tab.title,
+															chip,
+															button,
+															copy,
+														),
+													);
+												}
+												return { chip, button };
+											},
 										);
 									}
 								: undefined,

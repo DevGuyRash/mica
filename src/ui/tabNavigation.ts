@@ -30,7 +30,10 @@ export function mountNestedTabIndex(
 	buttons: readonly HTMLButtonElement[],
 	block: HTMLElement,
 	overrides: Map<string, boolean>,
-	choose: (path: number[], kind: "tab" | "tabs") => void,
+	mountRow: (
+		parent: HTMLElement,
+		entry: { title: string; path: number[]; choice?: NestedTabChoice },
+	) => { chip: HTMLElement; button: HTMLButtonElement },
 ): { branches: HTMLElement[]; refresh: () => void } {
 	const root = new Map<string, TabIndexBranch>();
 	for (const choice of choices) {
@@ -53,51 +56,52 @@ export function mountNestedTabIndex(
 	const selectedKeys = new Set<string>();
 	const selected = (path: readonly number[]): boolean => selectedKeys.has(path.join(","));
 	const read = (path: readonly number[], fallback: () => boolean) => overrides.get(ownership(path)) ?? fallback();
-	const renderChoice = (parent: HTMLElement, choice: NestedTabChoice, text: string): void => {
-		const button = parent.createEl("button", {
-			cls: "clickable-icon mica-side-nested-tab",
-			text,
-			attr: {
-				type: "button",
-				"aria-label": choice.context ? `${choice.title}, ${choice.context}` : choice.title,
-			},
+	const addDisclosure = (
+		chip: HTMLElement,
+		list: HTMLElement,
+		path: number[],
+		title: string,
+		fallback: () => boolean,
+	) => {
+		chip.addClass("has-mica-side-disclosure");
+		const toggle = chip.createEl("button", {
+			cls: "clickable-icon mica-side-disclosure",
+			attr: { type: "button", "aria-controls": list.id },
 		});
-		refreshers.push(() => {
-			if (selected(choice.path)) button.setAttribute("aria-current", "true");
-			else button.removeAttribute("aria-current");
+		setIcon(toggle, "chevron-right");
+		const update = () => {
+			const open = read(path, fallback);
+			list.hidden = !open;
+			toggle.setAttribute("aria-expanded", String(open));
+			toggle.setAttribute("aria-label", (open ? "Hide" : "Show") + " children of " + title);
+		};
+		toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+		toggle.addEventListener("click", (event) => {
+			event.stopPropagation();
+			overrides.set(ownership(path), list.hidden);
+			update();
 		});
-		button.addEventListener("click", () => choose(choice.path, "tab"));
+		refreshers.push(update);
 	};
 	const renderLevel = (list: HTMLElement, branches: ReadonlyMap<string, TabIndexBranch>): void => {
+		let index = 0;
 		for (const [key, branch] of branches) {
 			const row = list.createEl("li");
-			if (!branch.children.size) {
-				if (branch.choice) renderChoice(row, branch.choice, branch.title);
-				continue;
-			}
 			const path = key.split(",").map(Number);
-			const details = row.createEl("details");
-			const summary = details.createEl("summary", { text: branch.title, attr: { dir: "auto" } });
-			const fallback = () => (branch.groupPath ? selected(path.slice(0, -1)) : selected(path));
-			refreshers.push(() => {
-				details.open = read(path, fallback);
-			});
-			summary.addEventListener("click", (event) => {
-				event.preventDefault();
-				overrides.set(ownership(path), !details.open);
-				details.open = !details.open;
-			});
-			if (branch.choice) renderChoice(details, branch.choice, "Open " + branch.title);
-			if (branch.groupPath) {
-				const groupPath = [...branch.groupPath];
-				const jump = details.createEl("button", {
-					cls: "clickable-icon mica-side-nested-tab",
-					text: "Go to group",
-					attr: { type: "button", "aria-label": "Go to " + branch.title },
+			const { chip, button } = mountRow(row, { title: branch.title, path, choice: branch.choice });
+			if (branch.choice)
+				refreshers.push(() => {
+					const current = selected(path);
+					button.toggleClass("is-active", current);
+					if (current) button.setAttribute("aria-current", "true");
+					else button.removeAttribute("aria-current");
 				});
-				jump.addEventListener("click", () => choose(groupPath, "tabs"));
-			}
-			renderLevel(details.createEl("ul"), branch.children);
+			if (!branch.children.size) continue;
+			const nested = row.createEl("ul", { attr: { id: list.id + "-" + index++ } });
+			addDisclosure(chip, nested, path, branch.title, () =>
+				selected(branch.groupPath ? path.slice(0, -1) : path),
+			);
+			renderLevel(nested, branch.children);
 		}
 	};
 	const mounts: HTMLElement[] = [];
@@ -109,26 +113,8 @@ export function mountNestedTabIndex(
 		const path = key.split(",").map(Number);
 		const list = nav.createEl("ul", { cls: "mica-side-nested", attr: { id: button.id + "-branch" } });
 		nav.insertBefore(list, chip.nextSibling);
-		chip.addClass("has-mica-side-disclosure");
-		const toggle = chip.createEl("button", {
-			cls: "clickable-icon mica-side-disclosure",
-			attr: { type: "button", "aria-controls": list.id, "aria-label": "Show children of " + branch.title },
-		});
-		setIcon(toggle, "chevron-right");
-		const update = () => {
-			const open = read(path, () => selected(path));
-			list.hidden = !open;
-			toggle.setAttribute("aria-expanded", String(open));
-			toggle.setAttribute("aria-label", (open ? "Hide" : "Show") + " children of " + branch.title);
-		};
-		toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
-		toggle.addEventListener("click", (event) => {
-			event.stopPropagation();
-			overrides.set(ownership(path), list.hidden);
-			update();
-		});
+		addDisclosure(chip, list, path, branch.title, () => selected(path));
 		renderLevel(list, branch.children);
-		refreshers.push(update);
 		mounts.push(list);
 	}
 	const refresh = () => {
