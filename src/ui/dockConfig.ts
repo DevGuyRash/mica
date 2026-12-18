@@ -50,15 +50,6 @@ export const DEFAULT_DOCK_ACTION_LAYOUT: readonly DockActionId[] = [
 	"navigator",
 ];
 
-/** Navigation preferences do not change packing for the rest of the dock.
- * Test stock secondary membership and order without changing saved choices. */
-export function isStockDockActionLayout(layout: readonly DockActionId[]): boolean {
-	const actions = layout.filter((id) => id !== "all-tabs" && id !== "navigator");
-	return (
-		actions.length === LEGACY_DEFAULT_DOCK_ACTION_LAYOUT.length &&
-		actions.every((id, index) => id === LEGACY_DEFAULT_DOCK_ACTION_LAYOUT[index])
-	);
-}
 export const DOCK_ACTION_LAYOUT_DEFAULT_EPOCH = 1;
 
 const validActionIds = new Set<DockActionId>(DOCK_ACTION_OPTIONS.map((option) => option.id));
