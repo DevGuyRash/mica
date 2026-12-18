@@ -2,7 +2,7 @@
 	"canonical": "DevGuyRash/viewgram",
 	"files": {
 		".github/workflows/release.yml": "98c539d72d6c80ac4dcde80ea0df4a45304d436b0a7775513cb5ef4f86a227b1",
-		"docs/RELEASE-CONTRACT.md": "778634e9ce3ae14397386bf433c435433ea94d5f9cdfb6c1ffcb00380df3bf5f",
+		"docs/RELEASE-CONTRACT.md": "108ed10ab6d70af0d660c19048edd8a23c1ae6d0da3108d688244b0db13b1352",
 		"scripts/release.mjs": "2fc128aac4763d90b24f3ab31e3c43d163cffce151b8205cc93bf8e1cb70b48e",
 		"stylelint.obsidian-scanner.json": "d7a8288322a9cc46516ba0a02f4a7c1593c6c1a4c63b13c6b45037c4389f0def",
 		"tests/release-contract.test.mjs": "0fd0a684beb0fcab75177bd10d5581437079958c0f51be7a2e43aedfb4c915bf"
