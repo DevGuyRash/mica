@@ -158,7 +158,7 @@ describe("Mica traveling navigation", function () {
 						(_, selector, railSelector, dockSelector) => {
 							const card = document.querySelector<HTMLElement>(selector);
 							const rail = card?.querySelector<HTMLElement>(railSelector);
-							const list = rail?.querySelector<HTMLElement>('[role="tablist"]');
+							const list = rail?.querySelector<HTMLElement>('.mica-tab-nav[data-axis="y"]');
 							const pane = card?.closest(".cm-scroller, .markdown-preview-view");
 							const travel = document.querySelector<HTMLElement>(dockSelector);
 							if (!card || !rail || !list || !pane || !travel) return null;
@@ -170,6 +170,8 @@ describe("Mica traveling navigation", function () {
 								top: r.top - bounds.top,
 								bottomGap: bounds.bottom - r.bottom,
 								fraction: r.height / bounds.height,
+								role: list.getAttribute("role"),
+								label: list.getAttribute("aria-label"),
 								overflow: list.scrollHeight > list.clientHeight,
 								listScroll: list.scrollTop,
 								wheel: {
@@ -203,6 +205,8 @@ describe("Mica traveling navigation", function () {
 					{ timeoutMsg: "Rail or dock stayed outside the pane after scrolling without hovering" },
 				);
 				const before = (await geometry())!;
+				expect(before.role).toBe("group");
+				expect(before.label).toBe("Side index");
 				expect(before.fraction).toBeGreaterThan(0.82);
 				expect(before.top).toBeLessThan(90);
 				expect(before.overflow).toBe(true);

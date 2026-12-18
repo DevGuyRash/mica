@@ -91,7 +91,9 @@ Mica sizes generated fences automatically. If you edit the source by hand and in
 
 Click **All tabs** (the count and chevron in narrow panes) to search a group by title or jump directly to a position such as `#14`. The numbers distinguish duplicate titles. In editable groups, use Alt+Left/Right to move a focused tab. Use Up/Down and Enter to choose, or Escape to return without switching. Scrolling over a long strip pans across labels without activating them. At either end, the note scrolls normally.
 
-In a wide pane, **Side index** puts the group’s tabs in a numbered list beside the content. If the group contains nested tab groups, **Nested tabs** shows them indented under their ancestors and lets you go straight to a group or tab. The index follows the group as you scroll in Reading view and Live Preview. Use Up/Down for the vertical list and Left/Right for the row; Home and End move to the first and last sibling tab in either layout. Narrowing the pane restores the row without losing the active tab. The block’s **Navigate** menu still reaches nested destinations without the index. This is a view choice, not written to the note.
+In a wide pane, **Side index** puts the group’s tabs in a numbered list beside the content. Child groups and tabs appear indented directly below their parent. The active branch opens by default; use the chevron beside a parent to expand or collapse it without changing tabs. You can jump to a group or open an individual tab from the same list. The index follows the group as you scroll in Reading view and Live Preview. Use Up/Down for the vertical list and Left/Right for the row; Home and End move to the first and last sibling tab in either layout. Narrowing the pane restores the row without losing the active tab. The block’s **Navigate** menu still reaches nested destinations without the index. This is a view choice, not written to the note.
+
+When a horizontal tab row overflows, vertical wheel motion pans its tabs. At either end, Mica briefly catches the remaining motion so the note does not immediately shift. A new wheel gesture at the edge scrolls the note as usual.
 
 ### The block header and action menus
 

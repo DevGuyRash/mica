@@ -401,7 +401,7 @@ body[data-mica-density="compact"],
 	overflow-y: auto;
 	min-height: 0;
 }
-.mica-tab-nav[aria-orientation="vertical"] > .mica-tab-chip > button.mica-tab-btn {
+.mica-tab-nav[data-axis="y"] > .mica-tab-chip > button.mica-tab-btn {
 	width: 100%;
 	margin: 0;
 	border-radius: var(--mica-ctrl-radius);
@@ -409,7 +409,7 @@ body[data-mica-density="compact"],
 	padding-block: 5px;
 	padding-inline: 6px var(--mica-tab-menu-room, 6px);
 }
-.mica-tab-nav[aria-orientation="vertical"] .mica-tab-btn::before {
+.mica-tab-nav[data-axis="y"] .mica-tab-btn::before {
 	content: attr(data-position);
 	flex: 0 0 2ch;
 	text-align: end;
@@ -417,7 +417,7 @@ body[data-mica-density="compact"],
 	font-variant-numeric: tabular-nums;
 	color: var(--text-muted);
 }
-.mica-tab-nav[aria-orientation="vertical"] .mica-tab-btn.is-active::after {
+.mica-tab-nav[data-axis="y"] .mica-tab-btn.is-active::after {
 	inset-block: 4px;
 	inset-inline: 0 auto;
 	width: 3px;
@@ -4237,7 +4237,7 @@ body[data-mica-grip="left"] .mica-grid-tools {
 	}
 	.mica-tab-index.clickable-icon:not([hidden]),
 	.mica-tab-switcher.clickable-icon,
-	.mica-tab-nav[aria-orientation="vertical"] > .mica-tab-chip > button.mica-tab-btn {
+	.mica-tab-nav[data-axis="y"] > .mica-tab-chip > button.mica-tab-btn {
 		min-height: 40px;
 		min-width: 40px;
 	}
@@ -5296,26 +5296,60 @@ button.mica-vrow-gap:hover {
 	display: none;
 }
 
-/* A short active tab must still leave space for the optional nested rail. */
-.mica-side-index.has-mica-nested-index > .mica-tab-nav-outer {
-	min-block-size: min(16rem, 40dvh);
+.mica-tabs:not(.mica-side-index) > .mica-tab-nav-outer > .mica-tab-nav > .mica-side-nested,
+.mica-tabs:not(.mica-side-index) > .mica-tab-nav-outer > .mica-tab-nav > .mica-tab-chip > .mica-side-disclosure {
+	display: none;
 }
 
-.mica-side-nested {
-	flex: 0 1 auto;
-	min-block-size: 0;
-	max-block-size: 50%;
-	overflow: auto;
-	padding: 4px;
-	border-top: 1px solid var(--mica-border);
-	font-size: var(--font-ui-smaller);
+.mica-side-disclosure {
+	position: absolute;
+	inset-inline-start: 0;
+	inset-block-start: 0;
+	z-index: 1;
+	min-block-size: 30px;
+	min-inline-size: 24px;
+	color: var(--nav-collapse-icon-color, var(--text-muted));
 }
 
+.mica-side-disclosure[aria-expanded="true"] > svg {
+	transform: rotate(90deg);
+}
+
+.mica-side-index > .mica-tab-nav-outer > .mica-tab-nav > .mica-tab-chip.has-mica-side-disclosure > .mica-tab-btn {
+	padding-inline-start: 26px;
+}
+
+.mica-side-nested,
 .mica-side-nested ul {
 	list-style: none;
 	margin: 0;
-	padding-inline-start: 8px;
-	border-inline-start: 1px solid var(--mica-border);
+	padding-inline-start: 12px;
+	border-inline-start: 1px solid var(--nav-indentation-guide-color, var(--mica-border));
+}
+
+.mica-side-nested {
+	margin-inline-start: 13px;
+	flex: none;
+	font-size: var(--font-ui-smaller);
+}
+
+.mica-side-nested li {
+	position: relative;
+}
+
+.mica-side-nested li::before {
+	content: "";
+	position: absolute;
+	inset-inline-start: -12px;
+	inset-block-start: 14px;
+	inline-size: 8px;
+	border-block-start: 1px solid var(--nav-indentation-guide-color, var(--mica-border));
+	pointer-events: none;
+}
+
+.mica-side-nested-tab[aria-current="true"] {
+	background: var(--nav-item-background-active, var(--background-modifier-hover));
+	color: var(--nav-item-color-active, var(--text-normal));
 }
 
 .mica-side-nested summary {
@@ -5336,8 +5370,15 @@ button.mica-vrow-gap:hover {
 
 @media (pointer: coarse) {
 	.mica-side-nested summary,
-	.mica-side-nested-tab {
+	.mica-side-nested-tab,
+	.mica-side-disclosure {
 		min-block-size: 40px;
+	}
+	.mica-side-disclosure {
+		min-inline-size: 40px;
+	}
+	.mica-side-index > .mica-tab-nav-outer > .mica-tab-nav > .mica-tab-chip.has-mica-side-disclosure > .mica-tab-btn {
+		padding-inline-start: 42px;
 	}
 }
 

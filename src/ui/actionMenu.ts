@@ -75,13 +75,6 @@ export function openActionMenuAt(actions: readonly ActionSpec[], anchor: HTMLEle
 	return menu;
 }
 
-export function showActionMenuAtEvent(event: MouseEvent, actions: readonly ActionSpec[]): Menu {
-	const menu = new Menu();
-	populateActionMenu(menu, actions);
-	menu.showAtMouseEvent(event);
-	return menu;
-}
-
 /** Obsidian can load the native key scope after showing the menu.
  * A strip menu is never reopened once dismissed, even if load is still queued. */
 class StripMenu extends Menu {
@@ -108,6 +101,7 @@ export function mountActionMenu(
 ): {
 	button: HTMLButtonElement;
 	openGroup: (anchor: HTMLButtonElement, actions: readonly ActionSpec[]) => void;
+	openContext: (event: MouseEvent, tab: HTMLButtonElement, actions: readonly ActionSpec[]) => void;
 	isOpen: () => boolean;
 	close: (fallback?: HTMLElement) => void;
 	destroy: () => void;
@@ -127,6 +121,7 @@ export function mountActionMenu(
 	let menu: Menu | null = null;
 	let destroyed = false;
 	let trigger = button;
+	let focusTarget = button;
 	let keyWindow: Window | null = null;
 	let releaseKeyTimer = 0;
 	const menuScope = app ? new Scope() : null;
@@ -145,6 +140,7 @@ export function mountActionMenu(
 		keyWindow.removeEventListener("keydown", onMenuKeydown, true);
 		keyWindow = null;
 		trigger = button;
+		focusTarget = button;
 	};
 
 	const closeState = (expected: Menu): void => {
@@ -167,7 +163,7 @@ export function mountActionMenu(
 		closeState(current);
 	};
 	const close = (fallback?: HTMLElement): void => {
-		const anchor = trigger;
+		const anchor = focusTarget;
 		hide();
 		// A resize can pack a direct group away without detaching its button.
 		const target = [anchor, fallback, button].find(
@@ -175,13 +171,18 @@ export function mountActionMenu(
 		);
 		target?.focus({ preventScroll: true });
 	};
-	const open = (anchor: HTMLButtonElement, actions: readonly ActionSpec[], event?: MouseEvent): void => {
+	const open = (
+		anchor: HTMLButtonElement,
+		actions: readonly ActionSpec[],
+		event?: MouseEvent,
+		restoreTo = anchor,
+	): void => {
 		window.clearTimeout(openTimer);
 		window.clearTimeout(leaveTimer);
 		if (
 			destroyed ||
 			!anchor.isConnected ||
-			(anchor === button && !anchor.getClientRects().length) ||
+			(anchor === button && !restoreTo.getClientRects().length) ||
 			!actions.length ||
 			(menu && trigger === anchor)
 		)
@@ -194,10 +195,16 @@ export function mountActionMenu(
 			// Native selection can already have hidden the parent. In either case,
 			// keep the child on this strip so teardown and Escape own its lifetime.
 			hide();
-			open(anchor, children, selection.instanceOf(MouseEvent) && selection.detail > 0 ? selection : undefined);
+			open(
+				anchor,
+				children,
+				selection.instanceOf(MouseEvent) && selection.detail > 0 ? selection : undefined,
+				restoreTo,
+			);
 		});
 		menu = current;
 		trigger = anchor;
+		focusTarget = restoreTo;
 		current.onHide(() => closeState(current));
 		keyWindow = anchor.win;
 		if (app && menuScope) app.keymap.pushScope(menuScope);
@@ -238,6 +245,12 @@ export function mountActionMenu(
 	return {
 		button,
 		openGroup: open,
+		openContext: (event, tab, actions) => {
+			// The floating dots own the menu lifecycle and visual state, but
+			// right-click Escape returns focus to the invoking tab itself.
+			hide();
+			open(button, actions, event, tab);
+		},
 		isOpen: () => menu !== null,
 		close,
 		destroy: () => {

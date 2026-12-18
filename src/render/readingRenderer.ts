@@ -63,6 +63,7 @@ export function registerReadingRenderer(plugin: MicaPlugin): void {
 
 		try {
 			renderCst(parseBlock(source), el, {
+				renderedSource: source,
 				app: plugin.app,
 				sourcePath: ctx.sourcePath,
 				component: child,
