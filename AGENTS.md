@@ -651,14 +651,9 @@ Repository pushes, installation, activation and directory review have separate
 completion states.
 
 An exact branch preview does not verify future release assets or attestations.
-WHEN installing or activating an update THEN you SHALL verify the release and
-downloaded assets with supported `gh release` verification and require the
-published version's completed Obsidian full release review with zero errors and
-reviewed warning dispositions. Immutable `release/v0.2` attestations bind the
-tag, commit and assets; SLSA workflow build provenance remains separate evidence.
-WHEN GitHub and Obsidian disagree THEN you SHALL preserve both reports,
-protections and published assets and stop affected delivery pending diagnosis.
-Never fabricate provenance or weaken checks.
+WHEN installing or activating a private copy from GitHub THEN you SHALL verify that the release is technically qualified and verify the immutable release, signed source, build provenance and all three downloaded assets with the supported GitHub checks in RELEASING.md. Complete clean-vault smoke before changing a live vault. Pending Obsidian Community review does not block private installation.
+
+WHEN delivering through the Obsidian Community directory THEN you SHALL require the exact published version's completed full release review with zero errors and reviewed warning dispositions. Preserve both reports when GitHub and Obsidian disagree and stop the affected delivery path pending diagnosis. Never fabricate provenance or weaken checks.
 
 WHEN shipping through the GitOps workflow THEN you SHALL use its scripts for
 sync, inventory, staged sensitive-data scanning, signed Conventional Commit

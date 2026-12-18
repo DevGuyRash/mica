@@ -2,7 +2,7 @@
 
 ## Release and storage
 
-- WHEN preparing a public release THEN you SHALL complete the full current stable desktop suite and dedicated touch-emulation suite in [RELEASING.md](../RELEASING.md). The older install minimum is best effort, not a desktop release gate. Physical-device smoke is optional. Require the published version’s Community review and verified artifacts before clean-vault installation and smoke testing. Record each result separately from source checks.
+- WHEN preparing a public release THEN you SHALL complete the full current stable desktop suite and dedicated touch-emulation suite in [RELEASING.md](../RELEASING.md). The older install minimum is best effort, not a desktop release gate. Physical-device smoke is optional. For private installation, require the technically qualified signed release, verified immutable assets and clean-vault smoke. Require the published version’s full Community review for Community delivery, not for private installation. Record each result separately from source checks.
 - Existing-vault transfers need a current independent backup, a writer barrier (including Sync if used), real-Obsidian staging, and checks of history, restoration, and rollback. Retain original ledgers, journals, captured copies, and accepted/rejected stages until those checks pass. No automatic transfer of pre-0.3.0 histories or object garbage collection is available.
 - For optional Sync coverage, record what was actually tested. A pair of synced devices is not a prerequisite for publication or activation.
 

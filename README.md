@@ -20,7 +20,7 @@ If you already have note-local `.mica` folders from before 0.3.0, read [Versioni
 
 For manual installation:
 
-1. Choose one [published Mica release](https://github.com/DevGuyRash/mica/releases) that has passed the [release and Community review checks](RELEASING.md). Verify all three files from that same release.
+1. Choose one [published Mica release](https://github.com/DevGuyRash/mica/releases) that meets the [private GitHub installation checks](RELEASING.md#5-build-and-publish-artifacts). Verify all three files from that same release. The Obsidian Community listing and its review are separate.
 2. With Obsidian closed, copy `manifest.json`, `main.js`, and `styles.css` into `.obsidian/plugins/mica/` inside your vault.
 3. Reopen Obsidian and enable **Mica** under **Settings → Community plugins**.
 
