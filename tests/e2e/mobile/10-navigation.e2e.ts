@@ -276,19 +276,14 @@ describe("Touch qualification: startup and navigation", function () {
 				);
 				const dock = marker + " .mica-long-dock .mica-long-travel:not(.is-jumps-only)";
 				if (!identified) expect(await $(dock + ' [data-mica-dock-action="history"]').isExisting()).toBe(false);
-				const direct = $(dock + ' [data-mica-action="all-tabs"]');
-				const more = $(dock + ' [data-mica-responsive-role="overflow"]');
+				const direct = $(dock + ' [data-mica-action="navigate"]');
 				await browser.waitUntil(
 					async () =>
 						(await $(marker).getAttribute("data-mica-long-placement")) === "middle" &&
-						((await direct.isDisplayed()) || (await more.isDisplayed())),
+						(await direct.isDisplayed()),
 				);
-				if (await direct.isDisplayed()) await tap(await direct, "Reading dock All tabs");
-				else {
-					expect((await more.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain("all-tabs");
-					await tap(await more, "Reading dock actions");
-					await tapMenuItem("All tabs");
-				}
+				await tap(await direct, "Reading dock Navigate");
+				await tapMenuItem("Tab Navigator");
 				await tap(await $('.mica-tab-picker [data-position="4"]'), "Nested destination");
 				await $(".mica-tab-picker").waitForExist({ reverse: true });
 				await browser.waitUntil(async () =>

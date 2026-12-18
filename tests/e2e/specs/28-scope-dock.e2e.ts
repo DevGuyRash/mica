@@ -74,8 +74,7 @@ describe("Mica scope dock", function () {
 			await $(root + " .mica-tab-btn").waitForDisplayed();
 			const side = $(root + ' [data-mica-action="tab-index"]');
 			await side.waitForDisplayed();
-			const dockTabs = $(dock + ' [data-mica-action="all-tabs"]');
-			const more = $(dock + ' [data-mica-responsive-role="overflow"]');
+			const navigate = $(dock + ' [data-mica-action="navigate"]');
 			await side.click();
 			await $(root + " .mica-side-index").waitForDisplayed();
 			await $(root + ' button[role="tab"][data-position="2"]').click();
@@ -146,11 +145,8 @@ describe("Mica scope dock", function () {
 				Reflect.deleteProperty(window, "__originalScopeWrite");
 			});
 			await browser.action("pointer").move({ x: 12, y: 10, duration: 0 }).perform();
-			if (await dockTabs.isDisplayed()) await dockTabs.click();
-			else {
-				await more.click();
-				await clickLatestMenuItem("All tabs");
-			}
+			await navigate.click();
+			await clickLatestMenuItem("Tab Navigator");
 			await $(".mica-tab-picker").waitForDisplayed();
 			await $('.mica-tab-picker [data-position="3"]').click();
 			await expect($(root + ' button[role="tab"][data-position="3"]')).toHaveAttribute("aria-selected", "true");

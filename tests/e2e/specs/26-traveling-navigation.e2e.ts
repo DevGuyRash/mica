@@ -1,9 +1,10 @@
 import { $, browser, expect } from "@wdio/globals";
 import { obsidianPage } from "wdio-obsidian-service";
 import { clickLatestMenuItem, seedAndOpenNote, withMicaSettingsWindow } from "../helpers";
+import { expectNavigateGeometry } from "../navigatorJourney";
 
 const picker = '.mica-tab-picker[aria-label="All tabs"]';
-const directQuery = '[data-mica-action="all-tabs"]';
+const directQuery = '[data-mica-action="navigate"]';
 const overflowQuery = '[data-mica-responsive-role="overflow"]';
 const side = ".mica-tabs.mica-side-index > .mica-tab-nav-outer";
 
@@ -20,6 +21,11 @@ function deck(id: string): string {
 						":::",
 						":::tab Target",
 						"Nested destination.",
+						...Array.from({ length: 44 }, (_, index) => [
+							"::::section",
+							`Nested paragraph ${index}.`,
+							"::::",
+						]).flat(),
 						":::",
 						":::",
 					]
@@ -73,7 +79,7 @@ async function simulateLegacyDefault(): Promise<void> {
 	}, oldDefault);
 	await reloadMica();
 	expect(await savedLayout()).toMatchObject({
-		dockActionLayout: [...oldDefault, "all-tabs"],
+		dockActionLayout: [...oldDefault, "all-tabs", "navigator"],
 		dockActionLayoutDefaultEpoch: 1,
 	});
 }
@@ -103,7 +109,7 @@ describe("Mica traveling navigation", function () {
 			const dock = dockRoot + " .mica-long-dock > .mica-long-travel:not(.is-jumps-only)";
 			const direct = $(dock + " " + directQuery);
 			const overflow = $(dock + " " + overflowQuery);
-			const previousLayout = mode === "live" ? await savedLayout() : null;
+			const previousLayout = await savedLayout();
 			type Host = { vault: { getConfig(key: string): unknown; setConfig(key: string, value: unknown): void } };
 			const original = await browser.executeObsidian(({ app }) => {
 				const vault = (app as unknown as Host).vault;
@@ -119,6 +125,22 @@ describe("Mica traveling navigation", function () {
 			});
 			try {
 				if (mode === "live") await simulateLegacyDefault();
+				else {
+					const stock042 = [...oldDefault, "all-tabs"];
+					await browser.executeObsidian(async ({ app }, layout) => {
+						const plugin = (app as unknown as HostSettings).plugins.getPlugin("mica");
+						await plugin.saveData({
+							...(await plugin.loadData()),
+							dockActionLayout: layout,
+							dockActionLayoutDefaultEpoch: 1,
+						});
+					}, stock042);
+					await reloadMica();
+					expect(await savedLayout()).toMatchObject({
+						dockActionLayout: stock042,
+						dockActionLayoutDefaultEpoch: 1,
+					});
+				}
 				await seedAndOpenNote(file, source, { mode, overwriteExisting: true });
 				const toggle = $(block + ' [data-mica-action="tab-index"]');
 				await toggle.waitForDisplayed();
@@ -194,12 +216,20 @@ describe("Mica traveling navigation", function () {
 				expect(Math.abs((await geometry())!.scroll - before.scroll)).toBeLessThanOrEqual(1);
 
 				const open = async () => {
-					const action = (await direct.isDisplayed()) ? direct : overflow;
+					await expectNavigateGeometry(dock);
+					const action = direct;
 					await action.click();
-					if (action === overflow) await clickLatestMenuItem("All tabs");
+					await clickLatestMenuItem("Tab Navigator");
 					await $(picker).waitForDisplayed();
 					return action;
 				};
+				if (mode === "preview") {
+					await overflow.waitForDisplayed();
+					expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain(
+						"jump-bottom",
+					);
+					expect(await $(dock + ' [data-mica-action="jump-bottom"]').isExisting()).toBe(false);
+				}
 				const opener = await open();
 				await browser.keys("Escape");
 				await $(picker).waitForExist({ reverse: true });
@@ -207,19 +237,20 @@ describe("Mica traveling navigation", function () {
 
 				if (mode === "live") {
 					const editor = ".mica-dock-action-editor";
-					const chosen = () => $(editor + ' [aria-label="Your dock (in order)"]').$("button=All tabs");
-					const available = () => $(editor + ' [aria-label="Available controls"]').$("button=All tabs");
+					const chosen = () => $(editor + ' [aria-label="Your dock (in order)"]').$("button=Tab Navigator");
+					const available = () => $(editor + ' [aria-label="Available controls"]').$("button=Tab Navigator");
 					await withMicaSettingsWindow(editor, async () => {
 						await chosen().click();
 						await $(editor + ' button[aria-label="Remove selected control"]').click();
 						await available().waitForDisplayed();
 					});
 					await browser.waitUntil(
-						async () => (await savedLayout())?.dockActionLayout?.join() === oldDefault.join(),
+						async () =>
+							(await savedLayout())?.dockActionLayout?.join() === [...oldDefault, "navigator"].join(),
 					);
 					await reloadMica();
 					expect(await savedLayout()).toMatchObject({
-						dockActionLayout: oldDefault,
+						dockActionLayout: [...oldDefault, "navigator"],
 						dockActionLayoutDefaultEpoch: 1,
 					});
 					// Reloading a plugin does not replace the currently open CodeMirror
@@ -230,14 +261,18 @@ describe("Mica traveling navigation", function () {
 					await scrollMiddle();
 					await $(dock).waitForDisplayed();
 					expect(await $(block).getAttribute("data-mica-long-placement")).toBe("middle");
-					expect(await direct.isExisting()).toBe(false);
+					await direct.waitForDisplayed();
+					expect(await $(dock + ' [data-mica-action="jump-bottom"]').isExisting()).toBe(false);
+					expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain(
+						"jump-bottom",
+					);
 					await browser.executeObsidian((_, selector) => {
 						document.querySelector<HTMLElement>(selector)!.style.width = "320px";
 					}, block);
 					await scrollMiddle();
 					await overflow.waitForDisplayed();
 					expect(await overflow.getAttribute("data-mica-overflow-actions")).not.toContain("all-tabs");
-					await overflow.click();
+					await direct.click();
 					const menuText = () =>
 						browser.executeObsidian(() => {
 							const menu = [...document.querySelectorAll("body > .menu")]
@@ -248,7 +283,8 @@ describe("Mica traveling navigation", function () {
 					await browser.waitUntil(async () => !!(await menuText()), {
 						timeoutMsg: "The crowded dock menu did not open",
 					});
-					expect(await menuText()).not.toContain("All tabs");
+					expect(await menuText()).not.toContain("Tab Navigator");
+					expect(await menuText()).toContain("Object Navigator");
 					await browser.keys("Escape");
 
 					await withMicaSettingsWindow(editor, async () => {
@@ -280,6 +316,34 @@ describe("Mica traveling navigation", function () {
 						),
 					);
 				}
+				const copy = $(dock + " .mica-long-scope");
+				const copySearch = $(".modal-container .prompt-input");
+				await browser.executeObsidian(() => {
+					Reflect.set(window, "__dockOriginalClipboard", navigator.clipboard.writeText);
+					Reflect.set(window, "__dockClipboardWrites", []);
+					navigator.clipboard.writeText = async (value) => {
+						(Reflect.get(window, "__dockClipboardWrites") as string[]).push(value);
+					};
+				});
+				await copy.click();
+				await copySearch.waitForDisplayed();
+				await copySearch.setValue("Target");
+				const outerScope = async () =>
+					browser.executeObsidian(() => {
+						const label = [
+							...document.querySelectorAll<HTMLElement>(".mica-dock-scope-suggestion-label"),
+						].find(
+							(item) =>
+								item.textContent?.includes("Target") && !item.textContent.includes("Example group"),
+						);
+						if (!label?.getClientRects().length) return false;
+						label.click();
+						return true;
+					});
+				await browser.waitUntil(outerScope);
+				await copySearch.waitForDisplayed({ reverse: true });
+				await expect(copy).toHaveAttribute("aria-label", expect.stringContaining("Pinned"));
+
 				await open();
 				await $(picker + " input").setValue("Target");
 				const outer = $(picker + ' [data-position="17"]');
@@ -298,12 +362,30 @@ describe("Mica traveling navigation", function () {
 						return panel?.getClientRects().length && panel.textContent?.includes("Nested destination.");
 					}, block),
 				);
+				await scrollMiddle();
+				await copy.waitForDisplayed();
+				await expect(copy).toHaveAttribute("aria-label", expect.stringContaining("Pinned"));
+				const clipboardWrites = () =>
+					browser.executeObsidian(() => Reflect.get(window, "__dockClipboardWrites") as string[]);
+				expect(await clipboardWrites()).toEqual([]);
+				await copy.click();
+				await copySearch.waitForDisplayed();
+				await copySearch.setValue("Copy this tab");
+				await browser.keys("Enter");
+				await browser.waitUntil(async () => (await clipboardWrites()).length === 1);
+				expect((await clipboardWrites())[0]!.trim()).toBe("Outer page 17.");
 				expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), file)).toBe(
 					source,
 				);
 			} finally {
+				await browser.executeObsidian(() => {
+					const previous = Reflect.get(window, "__dockOriginalClipboard");
+					if (previous) navigator.clipboard.writeText = previous;
+					Reflect.deleteProperty(window, "__dockOriginalClipboard");
+					Reflect.deleteProperty(window, "__dockClipboardWrites");
+				});
 				await browser.releaseActions();
-				if (mode === "live") await restoreDockLayout(previousLayout);
+				await restoreDockLayout(previousLayout);
 				await browser.executeObsidian(({ app }, previous) => {
 					(app as unknown as Host).vault.setConfig("readableLineLength", previous.lineLength);
 					if (!previous.left) app.workspace.leftSplit.expand();
@@ -312,4 +394,68 @@ describe("Mica traveling navigation", function () {
 			}
 		});
 	}
+	it("offers only Object Navigator in a tabless dock and hides Navigate when both destinations are off", async function () {
+		const previous = await savedLayout();
+		try {
+			for (const enabled of [true, false]) {
+				await browser.executeObsidian(async ({ app }, showObject) => {
+					const plugin = (app as unknown as HostSettings).plugins.getPlugin("mica");
+					await plugin.saveData({
+						...(await plugin.loadData()),
+						dockActionLayout: showObject ? ["copy", "navigator"] : ["copy"],
+					});
+				}, enabled);
+				await reloadMica();
+				const file = `Tabless dock ${enabled}.md`;
+				const text = [
+					"---",
+					`mica-id: "${crypto.randomUUID()}"`,
+					"---",
+					"",
+					`\`\`\`mica id=tabless-${enabled}`,
+					...Array.from({ length: 110 }, (_, i) => `Tabless paragraph ${i}.\n`),
+					"\`\`\`",
+					...Array.from({ length: 25 }, (_, i) => `Trailing paragraph ${i}.\n`),
+				].join("\n");
+				await seedAndOpenNote(file, text, { mode: "preview", overwriteExisting: true });
+				const root = ".workspace-leaf.mod-active .markdown-reading-view .mica";
+				await $(root).waitForDisplayed();
+				await browser.waitUntil(() =>
+					browser.executeObsidian((_, selector) => {
+						const block = document.querySelector<HTMLElement>(selector);
+						const scroll = block?.closest<HTMLElement>(".markdown-preview-view");
+						if (!block || !scroll || block.clientHeight < 1200) return false;
+						if (block.dataset.micaLongPlacement === "middle") return true;
+						scroll.scrollTop +=
+							block.getBoundingClientRect().top - scroll.getBoundingClientRect().top + 700;
+						scroll.dispatchEvent(new Event("scroll"));
+						return false;
+					}, root),
+				);
+				const dock = root + " .mica-long-dock > .mica-long-travel:not(.is-jumps-only)";
+				await $(dock + " .mica-long-scope").waitForDisplayed();
+				const navigate = $(dock + ' [aria-label="Navigate"]');
+				if (enabled) {
+					await navigate.click();
+					const labels = await browser.executeObsidian(
+						() =>
+							[...document.querySelectorAll("body > .menu")]
+								.filter((node) => node.getClientRects().length)
+								.at(-1)?.textContent ?? "",
+					);
+					expect(labels).not.toContain("Tab Navigator");
+					await clickLatestMenuItem("Object Navigator");
+					await $(".mica-navpop").waitForDisplayed();
+					await browser.keys("Escape");
+					await $(".mica-navpop").waitForExist({ reverse: true });
+					await browser.waitUntil(() => navigate.isFocused());
+				} else {
+					expect(await navigate.isDisplayed()).toBe(false);
+				}
+				expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), file)).toBe(text);
+			}
+		} finally {
+			await restoreDockLayout(previous);
+		}
+	});
 });

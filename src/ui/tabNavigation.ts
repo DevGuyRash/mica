@@ -122,7 +122,13 @@ export function mountTabPicker(app: App, owner: Component) {
 		disposed = true;
 		picker?.close();
 	});
-	return (trigger: HTMLElement, tabs: readonly TabChoice[], current: number, choose: (index: number) => void) => {
+	return (
+		trigger: HTMLElement,
+		tabs: readonly TabChoice[],
+		current: number,
+		choose: (index: number) => void,
+		restoreFocus: () => HTMLElement = () => trigger,
+	) => {
 		if (picker || disposed || !tabs.length) return;
 		const announcesDialog = trigger.getAttribute("aria-haspopup") === "dialog";
 		if (announcesDialog) trigger.setAttribute("aria-expanded", "true");
@@ -130,7 +136,7 @@ export function mountTabPicker(app: App, owner: Component) {
 			picker = null;
 			if (announcesDialog) trigger.setAttribute("aria-expanded", "false");
 			if (disposed || !trigger.isConnected) return;
-			if (index === undefined) trigger.focus({ preventScroll: true });
+			if (index === undefined) restoreFocus().focus({ preventScroll: true });
 			else choose(index);
 		});
 		picker.open();
