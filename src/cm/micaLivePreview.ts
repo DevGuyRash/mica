@@ -989,11 +989,7 @@ function sourceBlockDock(plugin: MicaPlugin): Extension {
 					className: "mica-source-dock-responsive-actions",
 					buttonClass: "mica-source-dock-button",
 					menuClass: "mica-source-dock-button",
-					reservedWidth: () =>
-						(this.dock.querySelector<HTMLElement>(".mica-source-dock-name")?.offsetWidth ?? 0) +
-						(this.dock.querySelector<HTMLElement>(".mica-source-dock-scope")?.offsetWidth ?? 0) +
-						(this.sourceActionElements.get("history")?.offsetWidth ?? 0) +
-						32,
+					surface: { element: this.dock, owner: this.view.dom },
 				});
 				for (const [id, element] of this.sourceActionElements) {
 					if (id === "copy" || id === "history") continue;

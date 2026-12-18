@@ -9,6 +9,84 @@ export interface TabChoice {
 	title: string;
 	context?: string;
 }
+export interface NestedTabChoice extends TabChoice {
+	path: number[];
+	ancestors: readonly { path: readonly number[]; title: string; kind: "group" | "tab" }[];
+}
+
+interface TabIndexBranch {
+	title: string;
+	groupPath?: readonly number[];
+	children: Map<string, TabIndexBranch>;
+	choice?: NestedTabChoice;
+}
+
+/** Branches are scoped to this root tab group and keyed by mounted CST paths.
+ * The sibling tablist remains the drag/keyboard owner for the main strip. */
+export function mountNestedTabIndex(
+	mount: HTMLElement,
+	groupPath: readonly number[],
+	choices: readonly NestedTabChoice[],
+	choose: (path: number[], kind: "tab" | "tabs") => void,
+): HTMLElement {
+	const root = new Map<string, TabIndexBranch>();
+	for (const choice of choices) {
+		let branches = root;
+		for (const part of [...choice.ancestors.filter((part) => part.path.length > groupPath.length), choice]) {
+			const key = part.path.join(".");
+			let element = branches.get(key);
+			if (!element) {
+				element = { title: part.title, children: new Map() };
+				branches.set(key, element);
+			}
+			if (part === choice) element.choice = choice;
+			else if ("kind" in part && part.kind === "group") element.groupPath = part.path;
+			branches = element.children;
+		}
+	}
+
+	const viewport = mount.createEl("section", { cls: "mica-side-nested" });
+	const panel = viewport.createEl("details");
+	panel.open = true;
+	panel.createEl("summary", { text: "Nested tabs" });
+	const renderChoice = (parent: HTMLElement, choice: NestedTabChoice, text: string): void => {
+		const button = parent.createEl("button", {
+			cls: "clickable-icon mica-side-nested-tab",
+			text,
+			attr: {
+				type: "button",
+				"aria-label": choice.context ? `${choice.title}, ${choice.context}` : choice.title,
+			},
+		});
+		button.addEventListener("click", () => choose(choice.path, "tab"));
+	};
+	const renderLevel = (parent: HTMLElement, branches: ReadonlyMap<string, TabIndexBranch>): void => {
+		const list = parent.createEl("ul");
+		for (const branch of branches.values()) {
+			const row = list.createEl("li");
+			if (!branch.children.size) {
+				if (branch.choice) renderChoice(row, branch.choice, branch.title);
+				continue;
+			}
+			const details = row.createEl("details");
+			details.createEl("summary", { text: branch.title, attr: { dir: "auto" } });
+			if (branch.choice) renderChoice(details, branch.choice, "Open " + branch.title);
+			if (branch.groupPath) {
+				const groupPath = [...branch.groupPath];
+				const jump = details.createEl("button", {
+					cls: "clickable-icon mica-side-nested-tab",
+					text: "Go to group",
+					attr: { type: "button", "aria-label": "Go to " + branch.title },
+				});
+				jump.addEventListener("click", () => choose(groupPath, "tabs"));
+			}
+			renderLevel(details, branch.children);
+		}
+	};
+	renderLevel(panel, root);
+	return viewport;
+}
+
 const PAGE_SIZE = 60;
 
 /** Keep Obsidian's search, keyboard and dismissal semantics. The ordinal is a
@@ -190,7 +268,7 @@ function panTabs(nav: HTMLElement, event: WheelEvent): void {
 
 interface TabNavigation {
 	group: HTMLElement;
-	index?: { enabled: boolean; remember: (enabled: boolean) => void };
+	index?: { enabled: boolean; remember: (enabled: boolean) => void; nested?: (mount: HTMLElement) => HTMLElement };
 	nav: HTMLElement;
 	sticky: HTMLElement;
 	labels: readonly TabChoice[];
@@ -204,7 +282,7 @@ export function mountTabNavigation(
 	owner: Component,
 	{ group, index, nav, sticky, labels, active, buttons, choose }: TabNavigation,
 ): void {
-	if (buttons.length < 2) return;
+	if (buttons.length < 2 && !index?.nested) return;
 	nav.addEventListener("wheel", (event) => panTabs(nav, event), { passive: false });
 	const trigger = sticky.createEl("button", {
 		cls: "clickable-icon mica-tab-switcher",
@@ -216,6 +294,7 @@ export function mountTabNavigation(
 			"data-mica-action": "choose-tab",
 		},
 	});
+	trigger.hidden = buttons.length < 2;
 	trigger.createSpan({ cls: "mica-tab-caption", text: "All tabs" });
 	trigger.createSpan({ cls: "mica-tab-count", text: String(labels.length) });
 	setIcon(trigger.createSpan({ cls: "mica-tab-chevron" }), "chevron-down");
@@ -235,10 +314,19 @@ export function mountTabNavigation(
 		// One list, one active item. Rotate navigation, scrolling and drag axes
 		// together, and keep the reader's choice when a narrow pane falls back.
 		const innerPort = group.closest<HTMLElement>(".mica-tab-body, .mica-cell");
+		let nested: HTMLElement | undefined;
 		const layout = (): void => {
 			const fits = group.clientWidth >= 35 * (parseFloat(group.win.getComputedStyle(group).fontSize) || 16);
 			const side = fits && index.enabled;
-			if (!fits && toggle === group.ownerDocument.activeElement) trigger.focus({ preventScroll: true });
+			const focused = group.ownerDocument.activeElement;
+			if (!side && ((toggle === focused && !fits) || nested?.contains(focused))) {
+				(trigger.hidden ? buttons[active()] : trigger).focus({ preventScroll: true });
+			}
+			if (side && !nested && index.nested && nav.parentElement) {
+				nested = index.nested(nav.parentElement);
+				group.addClass("has-mica-nested-index");
+			}
+			if (nested) nested.hidden = !side;
 			toggle.hidden = !fits;
 			toggle.setAttribute("aria-pressed", String(side));
 			group.toggleClass("mica-side-index", side);

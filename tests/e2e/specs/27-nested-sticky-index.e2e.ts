@@ -70,7 +70,11 @@ describe("Mica nested Side index scroll ownership", function () {
 						mode === "preview",
 					),
 				);
-				const toggle = $(block + ' [data-mica-action="tab-index"]');
+				// A single outer tab with descendants now has an index of its own.
+				const scoped = kind === "tab" ? ".mica-tab-body" : ".mica-cell";
+				const toggle = $(
+					block + ` ${scoped} > .mica-tabs > .mica-tab-nav-outer [data-mica-action="tab-index"]`,
+				);
 				await toggle.waitForDisplayed();
 				await toggle.click();
 				await $(block + " " + rail).waitForExist();

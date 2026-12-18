@@ -2656,7 +2656,9 @@ describe("production editor, actions, and focused-history upgrade", function () 
 				return await browser.executeObsidian(() => ({
 					copied: String(Reflect.get(window, "__micaDockCopied")),
 					target:
-						document.querySelector(".mica-live-long-dock-portal .mica-long-scope-text")?.textContent ?? "",
+						document
+							.querySelector(".mica-live-long-dock-portal .mica-long-scope")
+							?.getAttribute("aria-label") ?? "",
 				}));
 			} finally {
 				await browser.executeObsidian(() => {
@@ -2704,9 +2706,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 		expect(liveDockAfterScroll.scrollTop - liveDockMiddle.scrollTop).toBeGreaterThan(50);
 		expect(Math.abs(liveDockAfterScroll.rootTop - liveDockMiddle.rootTop)).toBeGreaterThan(50);
 		expect(Math.abs(liveDockAfterScroll.top - liveDockMiddle.top)).toBeLessThanOrEqual(2);
-		await browser.executeObsidian(() => {
-			(document.querySelector(".mica-long-dock .mica-long-jump.is-bottom") as HTMLButtonElement).click();
-		});
+		await $('.mica-live-long-dock-portal .mica-long-dock [data-mica-action="jump-bottom"]').click();
 		await browser.waitUntil(
 			() =>
 				browser.executeObsidian(

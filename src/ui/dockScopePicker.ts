@@ -75,6 +75,13 @@ export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
 		setIcon(icon, item.kind === "resume" ? "scan" : item.kind === "copy" ? "copy" : scopeIcon(item.scope.kind));
 		const copy = el.createDiv({ cls: "mica-dock-scope-suggestion-copy" });
 		copy.createDiv({ cls: "mica-dock-scope-suggestion-label", text: item.label });
+		if (item.kind === "copy" && item.target === "current") {
+			const current = this.controller.current();
+			copy.createDiv({
+				cls: "mica-dock-scope-suggestion-kind",
+				text: `${reasonLabel(current.reason)} · ${current.breadcrumb.join(" › ")}`,
+			});
+		}
 		if (item.kind === "scope")
 			copy.createDiv({
 				cls: "mica-dock-scope-suggestion-kind",

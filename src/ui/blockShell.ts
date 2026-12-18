@@ -60,7 +60,14 @@ import {
 } from "./dockScope";
 import { buildDockRuntimeSource, sourceWithDraft } from "./dockScopeRuntime";
 import { DockScopePicker } from "./dockScopePicker";
-import { mountTabNavigation, mountTabPicker, revealTabButton, type TabChoice } from "./tabNavigation";
+import {
+	mountNestedTabIndex,
+	mountTabNavigation,
+	mountTabPicker,
+	revealTabButton,
+	type NestedTabChoice,
+	type TabChoice,
+} from "./tabNavigation";
 import { pinPanel } from "./popoverPosition";
 
 /** The hooks a rendered block uses to mutate itself (Live Preview only). */
@@ -132,6 +139,8 @@ export interface BlockUi {
 }
 
 export interface RenderCtx {
+	navigationTabs?: readonly DockTabChoice[];
+	nestedTabsByGroup?: ReadonlyMap<string, readonly DockTabChoice[]>;
 	app: App;
 	sourcePath: string;
 	component: Component;
@@ -330,7 +339,7 @@ function ownMenu(ctx: RenderCtx, menu: Menu): Menu {
 	return menu;
 }
 
-const pathKey = (path: number[]): string => path.join(",");
+const pathKey = (path: readonly number[]): string => path.join(",");
 const samePath = (a: number[], b: number[]): boolean => a.length === b.length && a.every((x, i) => x === b[i]);
 const prefixOf = (parent: number[], child: number[]): boolean =>
 	child.length === parent.length + 1 && parent.every((x, i) => x === child[i]);
@@ -667,6 +676,8 @@ export function renderCst(cst: Cst, el: HTMLElement, ctx: RenderCtx): void {
 		return;
 	}
 
+	ctx.navigationTabs = ctx.ui && !ctx.inspection ? [...dockTabChoices(cst)] : undefined;
+	ctx.nestedTabsByGroup = indexNestedDockTabs(ctx.navigationTabs ?? []);
 	const body = el.createDiv({ cls: "mica-block-body" });
 	ctx.combineTargets = [];
 	ctx.combineNeighbors = new WeakMap();
@@ -698,7 +709,7 @@ export function renderCst(cst: Cst, el: HTMLElement, ctx: RenderCtx): void {
 	renderNodes(cst.children, body, ctx, [], { insert: rootInsert, autoOpen });
 	ctx.buildingCombineIndex = false;
 	ctx.rebuildCombineIndex();
-	if (ctx.chip || (!ctx.inspection && ctx.ui && (ctx.longBlockControls ?? "contextual") !== "off")) {
+	if (ctx.chip || (!ctx.inspection && ctx.ui)) {
 		const footer = renderFooter(el, ctx, ctx.chip);
 		if (!ctx.inspection) mountLongBlockStatus(cst, el, header, footer, ctx);
 	}
@@ -3100,6 +3111,8 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	}
 	const sticky = navOuter.createDiv({ cls: "mica-tab-nav-sticky" });
 	const ui = ctx.ui;
+	const block = wrap.closest<HTMLElement>(".mica");
+	const navigationTabs = ctx.nestedTabsByGroup?.get(pk);
 	mountTabNavigation(ctx.app, ctx.component, {
 		group: wrap,
 		index:
@@ -3110,6 +3123,13 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 							if (enabled) (ui.sideIndexes ??= new Set()).add(pk);
 							else ui.sideIndexes?.delete(pk);
 						},
+						nested:
+							block && navigationTabs?.length
+								? (mount) =>
+										mountNestedTabIndex(mount, path, navigationTabs, (path, kind) =>
+											revealNode(ctx, block, { path, kind }),
+										)
+								: undefined,
 					}
 				: undefined,
 		nav,
@@ -4340,9 +4360,22 @@ function renderFooter(root: HTMLElement, ctx: RenderCtx, chip?: ChipInfo): Foote
 	return { bar, slot, cluster };
 }
 
-interface DockTabChoice extends TabChoice {
-	path: number[];
+interface DockTabChoice extends NestedTabChoice {
 	group: number;
+}
+
+function indexNestedDockTabs(choices: readonly DockTabChoice[]): ReadonlyMap<string, readonly DockTabChoice[]> {
+	const byGroup = new Map<string, DockTabChoice[]>();
+	for (const choice of choices) {
+		for (const ancestor of choice.ancestors) {
+			if (ancestor.kind !== "group" || ancestor.path.length + 1 === choice.path.length) continue;
+			const key = pathKey(ancestor.path);
+			const tabs = byGroup.get(key);
+			if (tabs) tabs.push(choice);
+			else byGroup.set(key, [choice]);
+		}
+	}
+	return byGroup;
 }
 
 /** Project the mounted CST in source order, including folded groups and tabs
@@ -4352,7 +4385,8 @@ function* dockTabChoices(cst: Cst): Generator<DockTabChoice> {
 	let groups = 0;
 	function* walk(
 		nodes: readonly MicaNode[],
-		context: { kind: "tabs"; id: number; label: string } | { kind: "grid" } | null = null,
+		context: { kind: "tabs"; id: number } | { kind: "grid" } | null = null,
+		ancestors: NestedTabChoice["ancestors"] = [],
 	): Generator<DockTabChoice> {
 		let sibling = 0;
 		for (const [index, node] of nodes.entries()) {
@@ -4367,23 +4401,25 @@ function* dockTabChoices(cst: Cst): Generator<DockTabChoice> {
 			if (node.name === "tabs") {
 				const id = ++groups;
 				const [title] = splitTitleAttrs(node.title);
-				yield* walk(node.children, {
-					kind: "tabs",
-					id,
-					label: title ? `Group ${id} · ${title}` : `Group ${id}`,
-				});
+				yield* walk(node.children, { kind: "tabs", id }, [
+					...ancestors,
+					{ path: [...path], title: title ? `Group ${id} · ${title}` : `Group ${id}`, kind: "group" },
+				]);
+			} else if (node.name === "tab" && context?.kind === "tabs") {
+				const [authored] = splitTitleAttrs(node.title);
+				sibling++;
+				const title = authored || `Tab ${sibling}`;
+				const address = [...path];
+				yield {
+					title,
+					context: ancestors.map((ancestor) => ancestor.title).join(" › "),
+					path: address,
+					group: context.id,
+					ancestors,
+				};
+				yield* walk(node.children, null, [...ancestors, { path: address, title, kind: "tab" }]);
 			} else {
-				if (node.name === "tab" && context?.kind === "tabs") {
-					const [title] = splitTitleAttrs(node.title);
-					sibling++;
-					yield {
-						title: title || `Tab ${sibling}`,
-						context: context.label,
-						path: [...path],
-						group: context.id,
-					};
-				}
-				yield* walk(node.children, node.name === "grid" ? { kind: "grid" } : null);
+				yield* walk(node.children, node.name === "grid" ? { kind: "grid" } : null, ancestors);
 			}
 			path.pop();
 		}
@@ -4403,6 +4439,8 @@ function mountLongBlockStatus(
 	const dockHost = createDiv();
 	dockHost.className = "mica-long-dock-host";
 	root.insertBefore(dockHost, root.querySelector(".mica-block-body"));
+	const inlineSlot = headerSlot ?? createDiv({ cls: "mica-inline-actions-no-header" });
+	if (!headerSlot) root.insertBefore(inlineSlot, dockHost);
 	// A sticky descendant of a CodeMirror block widget is vulnerable to the
 	// widget's virtualized geometry and to community-theme clip/overflow rules.
 	// Mount the middle dock on CodeMirror's stationary editor shell instead.
@@ -4506,8 +4544,8 @@ function mountLongBlockStatus(
 		),
 	});
 	name.setAttribute("title", name.textContent ?? "");
-	const scopeGroup = travel.createDiv({ cls: "mica-long-copy-scope" });
-	travel.toggleClass("mica-scope-dock", (ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT).includes("copy"));
+	const primary = travel.createDiv({ cls: "mica-block-primary-actions" });
+	const scopeGroup = primary.createDiv({ cls: "mica-long-copy-scope" });
 	scopeGroup.dataset.micaDockGroup = "copy";
 	const scope = scopeGroup.createEl("button", {
 		cls: "clickable-icon mica-long-scope",
@@ -4520,9 +4558,6 @@ function mountLongBlockStatus(
 	});
 	scope.createSpan({ cls: "mica-long-dock-verb", text: "Copy" });
 	scope.dataset.micaDockAction = "copy";
-	const breadcrumbText = scope.createSpan({ cls: "mica-long-scope-text" });
-	const breadcrumbParent = breadcrumbText.createSpan({ cls: "mica-scope-parent" });
-	const breadcrumbLeaf = breadcrumbText.createSpan({ cls: "mica-scope-leaf" });
 	setIcon(scope.createSpan({ cls: "mica-long-scope-chevron" }), "chevron-down");
 	let openScopePicker: DockScopePicker | null = null;
 	ctx.component.register(() => {
@@ -4573,9 +4608,6 @@ function mountLongBlockStatus(
 			]
 				.filter(Boolean)
 				.join(" › ") || compact;
-		const cut = breadcrumb.lastIndexOf(" › ");
-		breadcrumbParent.setText(cut >= 0 ? breadcrumb.slice(0, cut + 3) : "");
-		breadcrumbLeaf.setText(cut >= 0 ? breadcrumb.slice(cut + 3) : breadcrumb);
 		scope.setAttribute("aria-label", `Copy. ${reason}: ${description} in ${block}`);
 		scope.title = `${reason} copy target · ${breadcrumb}`;
 		scopeGroup.dataset.micaDockTargetReason = target.reason;
@@ -4583,6 +4615,11 @@ function mountLongBlockStatus(
 	});
 	ctx.component.register(unsubscribeTarget);
 	travel.appendChild(footer.cluster);
+	let requestedJump: { edge: "top" | "bottom"; until: number } | undefined;
+	const jumpTo = (edge: "top" | "bottom"): void => {
+		requestedJump = { edge, until: performance.now() + 700 };
+		scrollLongBlock(root, edge);
+	};
 	const jumps = travel.createDiv({ cls: "mica-long-jumps" });
 	const top = iconButton(jumps, "mica-head-btn mica-long-jump is-top", "arrow-up-to-line", "Jump to top of block");
 	top.dataset.micaDockAction = "jump-top";
@@ -4593,8 +4630,8 @@ function mountLongBlockStatus(
 		"Jump to bottom of block",
 	);
 	bottom.dataset.micaDockAction = "jump-bottom";
-	top.addEventListener("click", () => scrollLongBlock(root, "top"));
-	bottom.addEventListener("click", () => scrollLongBlock(root, "bottom"));
+	top.addEventListener("click", () => jumpTo("top"));
+	bottom.addEventListener("click", () => jumpTo("bottom"));
 	footer.slot.appendChild(travel);
 
 	const jumpOnly = dock.createDiv({ cls: "mica-long-travel is-jumps-only" });
@@ -4613,8 +4650,8 @@ function mountLongBlockStatus(
 		"Jump to bottom of block",
 	);
 	jumpOnlyBottom.dataset.micaDockAction = "jump-bottom";
-	jumpOnlyTop.addEventListener("click", () => scrollLongBlock(root, "top"));
-	jumpOnlyBottom.addEventListener("click", () => scrollLongBlock(root, "bottom"));
+	jumpOnlyTop.addEventListener("click", () => jumpTo("top"));
+	jumpOnlyBottom.addEventListener("click", () => jumpTo("bottom"));
 
 	const actionLayout = ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT;
 	const layout = new Set(actionLayout);
@@ -4639,7 +4676,7 @@ function mountLongBlockStatus(
 	}
 	const navigateActions: ActionSpec[] = [];
 	const navigate = mountActionMenu(
-		travel,
+		primary,
 		() => navigateActions,
 		"mica-head-btn mica-long-navigate",
 		"Navigate",
@@ -4649,7 +4686,7 @@ function mountLongBlockStatus(
 	navigate.button.createSpan({ cls: "mica-long-dock-verb", text: "Navigate" });
 	setIcon(navigate.button.createSpan({ cls: "mica-long-scope-chevron" }), "chevron-down");
 	navigate.button.dataset.micaAction = "navigate";
-	travel.insertBefore(navigate.button, scopeGroup);
+	primary.insertBefore(navigate.button, scopeGroup);
 	ctx.component.register(navigate.destroy);
 	const navigateAnchor = (): HTMLElement =>
 		navigate.button.isConnected && navigate.button.getClientRects().length
@@ -4668,18 +4705,14 @@ function mountLongBlockStatus(
 	const responsiveHost = createDiv();
 	responsiveHost.className = "mica-long-responsive-host";
 	travel.insertBefore(responsiveHost, jumps);
-	if (
-		mode === "contextual" &&
-		layout.has("all-tabs") &&
-		initial.index.byFamily.get("tab")?.length &&
-		!dockTabChoices(cst).next().done
-	) {
+	const tabs = ctx.navigationTabs ?? [];
+	if (layout.has("all-tabs") && tabs.length) {
 		const choiceButton = iconButton(footer.cluster, "mica-head-btn", "panels-top-left", "All tabs");
 		choiceButton.dataset.micaDockAction = "all-tabs";
 		choiceButton.setAttribute("aria-haspopup", "dialog");
 		const openPicker = mountTabPicker(ctx.app, ctx.component);
 		choiceButton.addEventListener("click", () => {
-			const choices = [...dockTabChoices(cst)];
+			const choices = tabs;
 			const first = choices[0];
 			if (!first) return;
 			const direct = responsiveHost.querySelector<HTMLElement>('[data-mica-action="all-tabs"]');
@@ -4717,12 +4750,13 @@ function mountLongBlockStatus(
 					const element = optionalActions.get(id);
 					const definition = DOCK_ACTION_OPTIONS.find((option) => option.id === id);
 					if (!element || !definition || element.dataset.micaDockAvailable === "false") return null;
+					const jump = id === "jump-top" || id === "jump-bottom";
 					return {
 						id,
 						label: element.getAttribute("aria-label") ?? definition.label,
 						icon: definition.icon,
-						directPriority: Math.min(4, index) as 0 | 1 | 2 | 3 | 4,
-						overflowOnly: defaults && id !== "save",
+						directPriority: (jump ? 0 : Math.min(4, index + 1)) as 0 | 1 | 2 | 3 | 4,
+						overflowOnly: defaults && id !== "save" && !jump,
 						danger: id === "revert",
 						disabled: element.instanceOf(HTMLButtonElement) ? element.disabled : false,
 						run: () => element.click(),
@@ -4736,15 +4770,7 @@ function mountLongBlockStatus(
 			className: "mica-long-responsive-actions",
 			buttonClass: "mica-head-btn",
 			menuClass: "mica-head-btn",
-			reservedWidth: () =>
-				Math.min(
-					root.clientWidth,
-					(name.offsetWidth || 0) +
-						(scopeGroup.hidden ? 0 : scopeGroup.offsetWidth || 0) +
-						(navigate.button.hidden ? 0 : navigate.button.offsetWidth || 0) +
-						(optionalActions.get("history")?.offsetWidth || 0) +
-						32,
-				),
+			surface: { element: travel, owner: dock, limit: root },
 		},
 	);
 	ctx.component.register(responsiveActions.destroy);
@@ -4771,13 +4797,15 @@ function mountLongBlockStatus(
 	});
 
 	const applyDockLayout = (placement: LongBlockPlacement): void => {
-		const floating = placement === "middle";
+		const floating = mode === "contextual" && placement === "middle";
 		for (const [id, element] of optionalActions) {
 			const allowed = layout.has(id);
-			const staysDirect = id === "history";
-			element.hidden = floating
-				? !allowed || !staysDirect
-				: element.dataset.micaDockAvailable === "false" || (id === "all-tabs" && placement === "short");
+			const jump = id === "jump-top" || id === "jump-bottom";
+			element.hidden = jump
+				? !allowed || mode !== "contextual" || floating
+				: floating
+					? !allowed || id !== "history"
+					: element.dataset.micaDockAvailable === "false" || id === "all-tabs";
 		}
 		for (const group of travel.querySelectorAll<HTMLElement>(".mica-block-edit-controls"))
 			group.hidden =
@@ -4785,14 +4813,17 @@ function mountLongBlockStatus(
 				Array.from(group.querySelectorAll<HTMLElement>("[data-mica-dock-action]")).every(
 					(control) => control.hidden,
 				);
-		navigate.button.hidden = !floating || !navigateActions.length;
+		navigate.button.hidden = !navigateActions.length;
 		responsiveHost.hidden = !floating;
+		jumps.hidden = floating || (!layout.has("jump-top") && !layout.has("jump-bottom"));
 		if (floating) responsiveActions.refresh();
-		scopeGroup.hidden = mode !== "contextual" || placement === "short" || !layout.has("copy");
+		scopeGroup.hidden = !layout.has("copy");
+		primary.hidden = scopeGroup.hidden && navigate.button.hidden;
 		jumpOnlyTop.hidden = !layout.has("jump-top");
 		jumpOnlyBottom.hidden = !layout.has("jump-bottom");
 	};
 	const place = (placement: LongBlockPlacement): void => {
+		const previous = root.dataset.micaLongPlacement;
 		const portal = ensureEditorPortal();
 		root.dataset.micaLongPlacement = placement;
 		root.dataset.micaLongMode = mode;
@@ -4800,17 +4831,32 @@ function mountLongBlockStatus(
 			portal.dataset.micaLongPlacement = placement;
 			portal.dataset.micaLongMode = mode;
 		}
-		// Short blocks already have a nearby header action. The extra direct
-		// copy affordance exists for the traveling contextual dock only.
-		const dismissNavigation = placement !== "middle" && navigate.isOpen();
+		const dismissNavigation = placement !== previous && navigate.isOpen();
 		applyDockLayout(placement);
 		jumpOnly.toggleClass("is-visible", mode === "jumps-only" && placement !== "short" && placement !== "bottom");
-		if (mode !== "contextual" || placement === "short" || placement === "bottom") footer.slot.appendChild(travel);
-		else if (placement === "top" && headerSlot) headerSlot.appendChild(travel);
-		else dock.appendChild(travel);
+		const active = root.ownerDocument.activeElement;
+		const primaryFocused = active instanceof HTMLElement && primary.contains(active);
+		const jumpFocused = active instanceof HTMLElement && jumps.contains(active);
+		if (mode === "contextual" && placement === "middle") dock.appendChild(travel);
+		else if (mode === "contextual" && placement === "top" && headerSlot) headerSlot.appendChild(travel);
+		else footer.slot.appendChild(travel);
+		if (mode !== "contextual" || placement === "short" || (!headerSlot && placement === "top")) {
+			inlineSlot.appendChild(primary);
+		} else if (primary.parentElement !== travel) travel.insertBefore(primary, footer.cluster);
+		header?.toggleClass("mica-has-inline-actions", Boolean(headerSlot?.contains(primary) && !primary.hidden));
+		if ((primaryFocused || jumpFocused) && !dismissNavigation && root.ownerDocument.activeElement !== active)
+			(active.getClientRects().length ? active : navigateAnchor()).focus({ preventScroll: true });
+		else if (jumpFocused && !active.getClientRects().length) navigateAnchor().focus({ preventScroll: true });
 		if (dismissNavigation) {
 			navigate.close();
 			navigateAnchor().focus({ preventScroll: true });
+		}
+		// Moving the real status strip into the footer changes the block's end
+		// after a smooth scroll has already picked its destination.
+		if (requestedJump?.edge === placement) {
+			const { until } = requestedJump;
+			requestedJump = undefined;
+			if (performance.now() < until) scrollLongBlock(root, placement, "auto");
 		}
 	};
 	mountLongBlockObserver(root, header, footer.bar, mode, ctx.component, place);

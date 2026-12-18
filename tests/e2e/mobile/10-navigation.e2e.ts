@@ -259,6 +259,7 @@ describe("Touch qualification: startup and navigation", function () {
 					":::",
 					":::",
 					"```",
+					...Array.from({ length: 24 }, (_, index) => `Outside this block ${index}.\n`),
 				].join("\n");
 				await seedAndOpenNote(note, source, { mode: "preview", overwriteExisting: true });
 				await browser.waitUntil(() =>
@@ -282,6 +283,46 @@ describe("Touch qualification: startup and navigation", function () {
 						(await $(marker).getAttribute("data-mica-long-placement")) === "middle" &&
 						(await direct.isDisplayed()),
 				);
+				if (identified) {
+					const overflow = $(dock + ' [data-mica-responsive-role="overflow"]');
+					const top = $(dock + ' [data-mica-action="jump-top"]');
+					if (await top.isDisplayed()) await touchPoint(await top, "Jump to block top", true);
+					else
+						expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain(
+							"jump-top",
+						);
+					const bottom = $(dock + ' [data-mica-action="jump-bottom"]');
+					if (await bottom.isDisplayed()) await tap(await bottom, "Jump to block bottom", true);
+					else {
+						await tap(await overflow, "Traveling dock actions", true);
+						await tapMenuItem("Jump to bottom of block");
+					}
+					await browser.waitUntil(
+						() =>
+							browser.executeObsidian((_, selector) => {
+								const block = document.querySelector<HTMLElement>(selector);
+								const pane = block?.closest<HTMLElement>(".markdown-preview-view");
+								return Boolean(
+									block?.dataset.micaLongPlacement === "bottom" &&
+									pane &&
+									Math.abs(
+										block.getBoundingClientRect().bottom - pane.getBoundingClientRect().bottom,
+									) < 8 &&
+									pane.scrollHeight - pane.clientHeight - pane.scrollTop > 40,
+								);
+							}, marker),
+						{ timeoutMsg: "Trusted touch did not align the block bottom before the end of the note" },
+					);
+					await browser.executeObsidian((_, selector) => {
+						const block = document.querySelector<HTMLElement>(selector)!;
+						const pane = block.closest<HTMLElement>(".markdown-preview-view")!;
+						pane.scrollTop += block.getBoundingClientRect().top - pane.getBoundingClientRect().top + 900;
+						pane.dispatchEvent(new Event("scroll"));
+					}, marker);
+					await browser.waitUntil(
+						async () => (await $(marker).getAttribute("data-mica-long-placement")) === "middle",
+					);
+				}
 				await tap(await direct, "Reading dock Navigate");
 				await tapMenuItem("Tab Navigator");
 				await tap(await $('.mica-tab-picker [data-position="4"]'), "Nested destination");
