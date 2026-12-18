@@ -21,19 +21,22 @@ interface TabIndexBranch {
 	choice?: NestedTabChoice;
 }
 
-/** Branches are scoped to this root tab group and keyed by mounted CST paths.
- * The sibling tablist remains the drag/keyboard owner for the main strip. */
+/** Keep the real tab buttons and their drag identities; insert related
+ * branches immediately after each owning tab in the same scrollport. */
 export function mountNestedTabIndex(
-	mount: HTMLElement,
+	nav: HTMLElement,
 	groupPath: readonly number[],
 	choices: readonly NestedTabChoice[],
+	buttons: readonly HTMLButtonElement[],
+	block: HTMLElement,
+	overrides: Map<string, boolean>,
 	choose: (path: number[], kind: "tab" | "tabs") => void,
-): HTMLElement {
+): { branches: HTMLElement[]; refresh: () => void } {
 	const root = new Map<string, TabIndexBranch>();
 	for (const choice of choices) {
 		let branches = root;
 		for (const part of [...choice.ancestors.filter((part) => part.path.length > groupPath.length), choice]) {
-			const key = part.path.join(".");
+			const key = part.path.join(",");
 			let element = branches.get(key);
 			if (!element) {
 				element = { title: part.title, children: new Map() };
@@ -45,10 +48,11 @@ export function mountNestedTabIndex(
 		}
 	}
 
-	const viewport = mount.createEl("section", { cls: "mica-side-nested" });
-	const panel = viewport.createEl("details");
-	panel.open = true;
-	panel.createEl("summary", { text: "Nested tabs" });
+	const refreshers: (() => void)[] = [];
+	const ownership = (path: readonly number[]) => path.slice(0, groupPath.length).join(",") + ":" + path.join(",");
+	const selectedKeys = new Set<string>();
+	const selected = (path: readonly number[]): boolean => selectedKeys.has(path.join(","));
+	const read = (path: readonly number[], fallback: () => boolean) => overrides.get(ownership(path)) ?? fallback();
 	const renderChoice = (parent: HTMLElement, choice: NestedTabChoice, text: string): void => {
 		const button = parent.createEl("button", {
 			cls: "clickable-icon mica-side-nested-tab",
@@ -58,18 +62,31 @@ export function mountNestedTabIndex(
 				"aria-label": choice.context ? `${choice.title}, ${choice.context}` : choice.title,
 			},
 		});
+		refreshers.push(() => {
+			if (selected(choice.path)) button.setAttribute("aria-current", "true");
+			else button.removeAttribute("aria-current");
+		});
 		button.addEventListener("click", () => choose(choice.path, "tab"));
 	};
-	const renderLevel = (parent: HTMLElement, branches: ReadonlyMap<string, TabIndexBranch>): void => {
-		const list = parent.createEl("ul");
-		for (const branch of branches.values()) {
+	const renderLevel = (list: HTMLElement, branches: ReadonlyMap<string, TabIndexBranch>): void => {
+		for (const [key, branch] of branches) {
 			const row = list.createEl("li");
 			if (!branch.children.size) {
 				if (branch.choice) renderChoice(row, branch.choice, branch.title);
 				continue;
 			}
+			const path = key.split(",").map(Number);
 			const details = row.createEl("details");
-			details.createEl("summary", { text: branch.title, attr: { dir: "auto" } });
+			const summary = details.createEl("summary", { text: branch.title, attr: { dir: "auto" } });
+			const fallback = () => (branch.groupPath ? selected(path.slice(0, -1)) : selected(path));
+			refreshers.push(() => {
+				details.open = read(path, fallback);
+			});
+			summary.addEventListener("click", (event) => {
+				event.preventDefault();
+				overrides.set(ownership(path), !details.open);
+				details.open = !details.open;
+			});
 			if (branch.choice) renderChoice(details, branch.choice, "Open " + branch.title);
 			if (branch.groupPath) {
 				const groupPath = [...branch.groupPath];
@@ -80,11 +97,50 @@ export function mountNestedTabIndex(
 				});
 				jump.addEventListener("click", () => choose(groupPath, "tabs"));
 			}
-			renderLevel(details, branch.children);
+			renderLevel(details.createEl("ul"), branch.children);
 		}
 	};
-	renderLevel(panel, root);
-	return viewport;
+	const mounts: HTMLElement[] = [];
+	for (const button of buttons) {
+		const key = button.dataset.micaTab ?? "";
+		const branch = root.get(key);
+		const chip = button.parentElement;
+		if (!branch?.children.size || !chip) continue;
+		const path = key.split(",").map(Number);
+		const list = nav.createEl("ul", { cls: "mica-side-nested", attr: { id: button.id + "-branch" } });
+		nav.insertBefore(list, chip.nextSibling);
+		chip.addClass("has-mica-side-disclosure");
+		const toggle = chip.createEl("button", {
+			cls: "clickable-icon mica-side-disclosure",
+			attr: { type: "button", "aria-controls": list.id, "aria-label": "Show children of " + branch.title },
+		});
+		setIcon(toggle, "chevron-right");
+		const update = () => {
+			const open = read(path, () => selected(path));
+			list.hidden = !open;
+			toggle.setAttribute("aria-expanded", String(open));
+			toggle.setAttribute("aria-label", (open ? "Hide" : "Show") + " children of " + branch.title);
+		};
+		toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
+		toggle.addEventListener("click", (event) => {
+			event.stopPropagation();
+			overrides.set(ownership(path), list.hidden);
+			update();
+		});
+		renderLevel(list, branch.children);
+		refreshers.push(update);
+		mounts.push(list);
+	}
+	const refresh = () => {
+		selectedKeys.clear();
+		for (const row of block.querySelectorAll<HTMLElement>(".is-active[data-mica-tab]")) {
+			if (!row.closest(".mica-tab-panel:not(.is-active)") && row.dataset.micaTab)
+				selectedKeys.add(row.dataset.micaTab);
+		}
+		for (const update of refreshers) update();
+	};
+	refresh();
+	return { branches: mounts, refresh };
 }
 
 const PAGE_SIZE = 60;
@@ -237,9 +293,20 @@ export function revealTabButton(nav: HTMLElement, button: HTMLButtonElement): vo
 	if (offset) nav.scrollLeft += offset;
 }
 
-/** A mouse wheel pans in reading order. At either boundary the same gesture
- * belongs to the note. Leave horizontal trackpad gestures and shortcuts native. */
-function panTabs(nav: HTMLElement, event: WheelEvent): void {
+// Native wheel events don't expose gesture boundaries. Treat closely spaced
+// events in the same direction as a tail, but never capture one indefinitely.
+const WHEEL_TAIL_IDLE_MS = 160;
+const WHEEL_TAIL_LIMIT_MS = 360;
+
+interface TabWheelTail {
+	direction: number;
+	lastEvent: number;
+	until: number;
+}
+
+/** Pan overflowing horizontal tabs in reading order. An arriving gesture may
+ * settle at the edge before a fresh vertical gesture scrolls the note. */
+function panTabs(nav: HTMLElement, event: WheelEvent, tail: TabWheelTail): void {
 	if (
 		nav.dataset.axis === "y" ||
 		!event.cancelable ||
@@ -249,10 +316,16 @@ function panTabs(nav: HTMLElement, event: WheelEvent): void {
 		event.ctrlKey ||
 		event.metaKey ||
 		event.altKey ||
-		event.shiftKey ||
-		nav.scrollWidth <= nav.clientWidth
-	)
+		event.shiftKey
+	) {
+		tail.direction = 0;
 		return;
+	}
+	const max = nav.scrollWidth - nav.clientWidth;
+	if (max <= 0) {
+		tail.direction = 0;
+		return;
+	}
 	const mode = event.deltaMode;
 	const unit =
 		mode === WheelEvent.DOM_DELTA_PAGE
@@ -262,28 +335,48 @@ function panTabs(nav: HTMLElement, event: WheelEvent): void {
 				: 1;
 	const before = nav.scrollLeft;
 	const sign = nav.win.getComputedStyle(nav).direction === "rtl" ? -1 : 1;
+	const direction = Math.sign(event.deltaY);
+	const time = event.timeStamp;
 	nav.scrollLeft += sign * event.deltaY * unit;
-	if (nav.scrollLeft !== before) event.preventDefault();
+	if (nav.scrollLeft !== before) {
+		event.preventDefault();
+		const offset = sign * nav.scrollLeft;
+		const atEnd = direction > 0 ? offset >= max - 1 : offset <= 1;
+		tail.direction = atEnd ? direction : 0;
+		tail.lastEvent = time;
+		tail.until = time + WHEEL_TAIL_LIMIT_MS;
+	} else if (tail.direction === direction && time - tail.lastEvent <= WHEEL_TAIL_IDLE_MS && time <= tail.until) {
+		tail.lastEvent = time;
+		event.preventDefault();
+	} else {
+		tail.direction = 0;
+	}
 }
 
 interface TabNavigation {
 	group: HTMLElement;
-	index?: { enabled: boolean; remember: (enabled: boolean) => void; nested?: (mount: HTMLElement) => HTMLElement };
+	index?: {
+		enabled: boolean;
+		remember: (enabled: boolean) => void;
+		nested?: () => ReturnType<typeof mountNestedTabIndex>;
+	};
 	nav: HTMLElement;
 	sticky: HTMLElement;
 	labels: readonly TabChoice[];
 	active: () => number;
 	buttons: readonly HTMLButtonElement[];
+	panels: readonly HTMLElement[];
 	choose: (index: number) => void;
 }
 
 export function mountTabNavigation(
 	app: App,
 	owner: Component,
-	{ group, index, nav, sticky, labels, active, buttons, choose }: TabNavigation,
+	{ group, index, nav, sticky, labels, active, buttons, panels, choose }: TabNavigation,
 ): void {
 	if (buttons.length < 2 && !index?.nested) return;
-	nav.addEventListener("wheel", (event) => panTabs(nav, event), { passive: false });
+	const wheelTail: TabWheelTail = { direction: 0, lastEvent: 0, until: 0 };
+	nav.addEventListener("wheel", (event) => panTabs(nav, event, wheelTail), { passive: false });
 	const trigger = sticky.createEl("button", {
 		cls: "clickable-icon mica-tab-switcher",
 		attr: {
@@ -314,19 +407,27 @@ export function mountTabNavigation(
 		// One list, one active item. Rotate navigation, scrolling and drag axes
 		// together, and keep the reader's choice when a narrow pane falls back.
 		const innerPort = group.closest<HTMLElement>(".mica-tab-body, .mica-cell");
-		let nested: HTMLElement | undefined;
+		let nested: ReturnType<typeof mountNestedTabIndex> | undefined;
 		const layout = (): void => {
 			const fits = group.clientWidth >= 35 * (parseFloat(group.win.getComputedStyle(group).fontSize) || 16);
 			const side = fits && index.enabled;
 			const focused = group.ownerDocument.activeElement;
-			if (!side && ((toggle === focused && !fits) || nested?.contains(focused))) {
+			if (
+				!side &&
+				((toggle === focused && !fits) ||
+					nested?.branches.some((branch) => branch.contains(focused)) ||
+					(focused?.classList.contains("mica-side-disclosure") && nav.contains(focused)))
+			) {
 				(trigger.hidden ? buttons[active()] : trigger).focus({ preventScroll: true });
 			}
 			if (side && !nested && index.nested && nav.parentElement) {
-				nested = index.nested(nav.parentElement);
-				group.addClass("has-mica-nested-index");
+				nested = index.nested();
+				const onSelect = () => nested?.refresh();
+				const block = group.closest(".mica");
+				block?.addEventListener("mica-dock-selection", onSelect);
+				owner.register(() => block?.removeEventListener("mica-dock-selection", onSelect));
 			}
-			if (nested) nested.hidden = !side;
+			if (side) nested?.refresh();
 			toggle.hidden = !fits;
 			toggle.setAttribute("aria-pressed", String(side));
 			group.toggleClass("mica-side-index", side);
@@ -341,7 +442,26 @@ export function mountTabNavigation(
 				else group.style.removeProperty(property);
 			}
 			nav.dataset.axis = side ? "y" : "x";
-			nav.setAttribute("aria-orientation", side ? "vertical" : "horizontal");
+			// An interleaved hierarchy is a named group, not a tablist with
+			// actionable tree links smuggled in as apparent tab children.
+			const tree = side && Boolean(nested?.branches.length);
+			nav.setAttribute("role", tree ? "group" : "tablist");
+			nav.setAttribute("aria-label", tree ? "Side index" : "Tabs");
+			if (tree) nav.removeAttribute("aria-orientation");
+			else nav.setAttribute("aria-orientation", side ? "vertical" : "horizontal");
+			for (const [k, button] of buttons.entries()) {
+				if (tree) {
+					button.removeAttribute("role");
+					button.removeAttribute("aria-selected");
+					if (k === active()) button.setAttribute("aria-current", "true");
+					else button.removeAttribute("aria-current");
+				} else {
+					button.setAttribute("role", "tab");
+					button.setAttribute("aria-selected", String(k === active()));
+					button.removeAttribute("aria-current");
+				}
+				panels[k].setAttribute("role", tree ? "region" : "tabpanel");
+			}
 		};
 		toggle.addEventListener("pointerdown", (event) => event.stopPropagation());
 		toggle.addEventListener("click", (event) => {

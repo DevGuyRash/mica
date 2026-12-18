@@ -140,6 +140,7 @@ class MicaWidget extends WidgetType {
 		host.micaApplyMany = applyMany;
 		host.micaMoveAcross = (move) => this.moveAcross(view, move);
 		const renderCtx: RenderCtx = {
+			renderedSource: this.content,
 			app: this.plugin.app,
 			sourcePath,
 			component: child,

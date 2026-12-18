@@ -80,6 +80,115 @@ for (const mode of ["live", "preview"] as const) {
 				width,
 			);
 
+		it("keeps the active branch visibly connected to its parent in a long sticky index", async function () {
+			const id = "long-inline-tree-" + mode;
+			const file = "Long tree rail " + mode + ".md";
+			const original = source(id, true).replace(
+				":::tab Right parent\n",
+				":::tab Right parent\n" +
+					Array.from({ length: 90 }, (_, n) => `Long branch paragraph ${n}.\n\n`).join(""),
+			);
+			const card = target(id);
+			await open(file, original, id);
+			await narrow(card, 620);
+			const nav = card + " .mica-tabs > .mica-tab-nav-outer > .mica-tab-nav";
+			await $(nav + ' > .mica-tab-chip [role="tab"][aria-controls$="-2-panel"]').click();
+			await $(card + " .mica-tabs > .mica-tab-nav-outer [data-mica-action='tab-index']").click();
+			const branch = nav + " > .mica-side-nested:not([hidden])";
+			await browser
+				.waitUntil(() =>
+					browser.executeObsidian((_, selector) => {
+						const rail = document.querySelector<HTMLElement>(selector);
+						const leaf = rail?.querySelector("summary");
+						const port = rail?.closest(".cm-scroller,.markdown-preview-view");
+						if (!rail || !leaf || !port) return false;
+						const box = leaf.getBoundingClientRect();
+						const pane = port.getBoundingClientRect();
+						const hit = leaf.ownerDocument.elementFromPoint(
+							box.left + box.width / 2,
+							box.top + box.height / 2,
+						);
+						return (
+							rail.previousElementSibling
+								?.querySelector('[aria-current="true"]')
+								?.textContent?.includes("Right parent") &&
+							box.top >= pane.top &&
+							box.bottom <= pane.bottom &&
+							leaf.contains(hit)
+						);
+					}, branch),
+				)
+				.catch(async (cause: unknown) => {
+					const state = await browser.executeObsidian((_, selector) => {
+						const b = document.querySelector(selector)!;
+						const r = (e: Element) => {
+							const box = e.getBoundingClientRect();
+							return [
+								e.textContent?.slice(0, 30),
+								box.x,
+								box.y,
+								box.width,
+								box.height,
+								e.getAttribute("hidden"),
+								e.ownerDocument.elementFromPoint(box.x + 12, box.y + box.height / 2)?.className,
+							];
+						};
+						return {
+							pane: r(b.closest(".cm-scroller,.markdown-preview-view")!),
+							tab: [...b.querySelectorAll(".mica-tab-btn[aria-selected=true]")].map(r),
+							branches: [...b.querySelectorAll(".mica-side-nested, .mica-side-nested summary")]
+								.slice(0, 9)
+								.map(r),
+						};
+					}, card);
+					throw new Error("Active branch not reachable: " + JSON.stringify(state), { cause });
+				});
+			const toggle = $(nav + ' [aria-label="Hide children of Right parent"]');
+			await toggle.click();
+			await $(branch).waitForDisplayed({ reverse: true });
+			await browser.keys("Enter");
+			await $(branch).waitForDisplayed();
+			expect(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), file)).toBe(original);
+			expect(await $(nav).getAttribute("role")).toBe("group");
+			expect(await $(nav).getAttribute("aria-label")).toBe("Side index");
+		});
+
+		if (mode === "live") {
+			it("does not apply a collapsed path to a different tab after reordering", async function () {
+				const id = "tree-reorder-ownership";
+				const file = "Tree reorder ownership.md";
+				const original = source(id);
+				const card = `.workspace-leaf.mod-active .mica-lp[data-mica-block-id="${id}"]`;
+				await open(file, original, id);
+				await narrow(card, 620);
+				const nav = card + " .mica-tabs > .mica-tab-nav-outer > .mica-tab-nav";
+				const parent = (position: number) =>
+					$(nav + ` > .mica-tab-chip > .mica-tab-btn[data-position="${position}"]`);
+				await parent(3).click();
+				await $(card + " .mica-tabs > .mica-tab-nav-outer [data-mica-action='tab-index']").click();
+				await $(nav + ' [aria-label="Hide children of Right parent"]').click();
+				await $(nav + ' [aria-label="Show children of Right parent"]').waitForDisplayed();
+				await parent(2).click();
+				await browser.execute((element) => (element as HTMLElement).focus(), await parent(2).getElement());
+				await browser.keys(["Alt", "ArrowRight", "NULL"]);
+				await browser.waitUntil(async () => {
+					const bytes = await browser.executeObsidian(({ app }, name) => app.vault.adapter.read(name), file);
+					const right = bytes.indexOf(":::tab Right parent");
+					return right >= 0 && right < bytes.indexOf(":::tab Left parent");
+				});
+				await narrow(card, 620);
+				await parent(3).click();
+				const fresh = $(nav + ' > .mica-tab-chip [aria-label="Hide children of Left parent"]');
+				await fresh.waitForDisplayed();
+				expect(await fresh.getAttribute("aria-expanded")).toBe("true");
+				const old = $(nav + ' > .mica-tab-chip [aria-label="Show children of Right parent"]');
+				expect(await old.getAttribute("aria-expanded")).toBe("false");
+				const bytes = await browser.executeObsidian(({ app }, name) => app.vault.adapter.read(name), file);
+				expect(bytes).toContain("left exact marker");
+				expect(bytes).toContain("right exact marker");
+			});
+		}
+
 		it("reaches duplicate nested destinations through the Side Index and the inline fallback", async function () {
 			const id = "inline-tree-" + mode;
 			const file = "Inline nested tree " + mode + ".md";
@@ -95,14 +204,15 @@ for (const mode of ["live", "preview"] as const) {
 			}, card);
 			const toggle = $(card + " .mica-tabs > .mica-tab-nav-outer [data-mica-action='tab-index']");
 			await toggle.click();
-			const tree = $(card + " .mica-side-nested");
-			await tree.waitForDisplayed();
-			const right = tree.$("summary=Right parent");
+			const right = $(card + ' .mica-side-disclosure[aria-label="Show children of Right parent"]');
+			await right.waitForDisplayed();
 			await right.click();
+			const tree = $(card + " .mica-side-nested:not([hidden])");
+			await tree.waitForDisplayed();
 			const child = tree.$("summary=Group 3 · Shared group");
 			await child.click();
 			const branches = await browser.executeObsidian((_, selector) => {
-				const e = document.querySelector(selector + " .mica-side-nested")!;
+				const e = document.querySelector(selector + " .mica-side-index > .mica-tab-nav-outer > .mica-tab-nav")!;
 				return [...e.querySelectorAll<HTMLButtonElement>("button")]
 					.filter((b) => b.textContent === "Same")
 					.map((b) => ({
@@ -114,6 +224,15 @@ for (const mode of ["live", "preview"] as const) {
 			expect(branches[0].label).toContain("Left parent");
 			expect(branches[1].label).toContain("Right parent");
 			expect(branches[1].indent).toBeGreaterThanOrEqual(24);
+			expect(
+				await browser.executeObsidian(
+					(_, selector) =>
+						[...document.querySelectorAll(selector + " summary")].some(
+							(row) => row.textContent === "Nested tabs",
+						),
+					card,
+				),
+			).toBe(false);
 			const treeRight = $(card + " .mica-side-nested button[aria-label^='Same,'][aria-label*='Right parent']");
 			await browser
 				.waitUntil(
@@ -122,7 +241,7 @@ for (const mode of ["live", "preview"] as const) {
 							const button = document.querySelector<HTMLButtonElement>(
 								selector + " .mica-side-nested button[aria-label^='Same,'][aria-label*='Right parent']",
 							);
-							const rail = button?.closest<HTMLElement>(".mica-side-nested");
+							const rail = button?.closest<HTMLElement>(".mica-tab-nav");
 							if (!rail || !button) return false;
 							const r = button.getBoundingClientRect();
 							const pane = rail.getBoundingClientRect();

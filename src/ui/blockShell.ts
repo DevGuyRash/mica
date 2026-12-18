@@ -35,7 +35,7 @@ import { DEFAULT_COPY_OPTIONS, type CopyOptions, type CopyTarget } from "./copyP
 import { writeClipboardProjection } from "./clipboard";
 import { resolveExactCopySelection, type CopySelectionRef } from "./copySelection";
 import { blockNameValidationError, displayBlockName, type BlockNamePresentation } from "../identity/blockLabel";
-import { mountActionMenu, populateActionMenu, showActionMenuAtEvent, type ActionSpec } from "./actionMenu";
+import { mountActionMenu, populateActionMenu, type ActionSpec } from "./actionMenu";
 import { filterSectionActions, type SectionActionPreferenceId } from "./sectionActionPrefs";
 import { mountResponsiveActionStrip } from "./responsiveActionStrip";
 import { openIconPicker } from "./iconPicker";
@@ -106,6 +106,7 @@ export interface BlockUi {
 	active: Map<string, number>;
 	/** View-only layout preference, keyed like active tabs; never serialized to the note. */
 	sideIndexes?: Set<string>;
+	sideIndexDisclosure?: { source: string; overrides: Map<string, boolean> };
 	reveal: Reveal | null;
 	draft: {
 		key: string;
@@ -138,6 +139,7 @@ export interface BlockUi {
 }
 
 export interface RenderCtx {
+	renderedSource?: string;
 	navigationTabs?: readonly DockTabChoice[];
 	nestedTabsByGroup?: ReadonlyMap<string, readonly DockTabChoice[]>;
 	app: App;
@@ -2967,7 +2969,9 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	const tabCopies: CopyControl[] = [];
 	const setSelected = (k: number, selected: boolean): void => {
 		btns[k].toggleClass("is-active", selected);
-		btns[k].setAttribute("aria-selected", String(selected));
+		if (btns[k].getAttribute("role") === "tab") btns[k].setAttribute("aria-selected", String(selected));
+		else if (selected) btns[k].setAttribute("aria-current", "true");
+		else btns[k].removeAttribute("aria-current");
 		btns[k].tabIndex = selected ? 0 : -1;
 		panelEls[k].toggleClass("is-active", selected);
 	};
@@ -3056,8 +3060,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 				if (chip.querySelector(".mica-rename")) return;
 				event.preventDefault();
 				event.stopPropagation();
-				if (tabMenu.isOpen()) tabMenu.close();
-				ownMenu(ctx, showActionMenuAtEvent(event, actions()));
+				tabMenu.openContext(event, btn);
 			});
 		}
 
@@ -3124,10 +3127,25 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 						},
 						nested:
 							block && navigationTabs?.length
-								? (mount) =>
-										mountNestedTabIndex(mount, path, navigationTabs, (path, kind) =>
-											revealNode(ctx, block, { path, kind }),
-										)
+								? () => {
+										// Raw render paths are not tab identities. An edit
+										// can put another tab in the same slot.
+										const source = ctx.renderedSource;
+										const overrides =
+											source !== undefined && ui.sideIndexDisclosure?.source === source
+												? ui.sideIndexDisclosure.overrides
+												: new Map<string, boolean>();
+										if (source !== undefined) ui.sideIndexDisclosure = { source, overrides };
+										return mountNestedTabIndex(
+											nav,
+											path,
+											navigationTabs,
+											btns,
+											block,
+											overrides,
+											(path, kind) => revealNode(ctx, block, { path, kind }),
+										);
+									}
 								: undefined,
 					}
 				: undefined,
@@ -3136,6 +3154,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 		labels,
 		active: () => active,
 		buttons: btns,
+		panels: panelEls,
 		choose: (index) => activate(index, true),
 	});
 	const groupCopy: CopyControl = {
@@ -3193,6 +3212,7 @@ function renderTabs(node: Container, el: HTMLElement, ctx: RenderCtx, path: numb
 	);
 
 	nav.addEventListener("keydown", (ev: KeyboardEvent) => {
+		if (ev.target instanceof Element && ev.target.closest(".mica-side-nested,.mica-side-disclosure")) return;
 		if (ev.target instanceof HTMLInputElement && ev.target.classList.contains("mica-rename")) return;
 		if (ev.altKey) return; // Alt+arrows = reorder (handled on the chip)
 		const current = active;

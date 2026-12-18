@@ -172,6 +172,7 @@ describe("Mica tab navigation", function () {
 			expect(await tabMenuTitles(copyLabel)).toEqual(expected);
 			expect(await tab.getAttribute("aria-selected")).toBe("false");
 			await dismissTabMenu(copyLabel);
+			expect(await tab.isFocused()).toBe(true);
 
 			await tab.click();
 			await browser.execute(
@@ -1105,6 +1106,84 @@ describe("Mica tab navigation", function () {
 		await browser.waitUntil(async () => (await position()).y < origin.y, {
 			timeoutMsg: "The right edge trapped the note's scroll",
 		});
+	});
+	for (const mode of ["preview", "live"] as const) {
+		it("lets wheel momentum settle at both tab edges before releasing note scroll in " + mode, async function () {
+			const file = "Tab wheel tail " + mode + ".md";
+			const paragraph = "Scrollable text outside the group.\n\n";
+			const source = paragraph.repeat(12) + deck("nav-wheel-tail-" + mode, 14) + "\n\n" + paragraph.repeat(16);
+			await seedAndOpenNote(file, source, { mode, overwriteExisting: true });
+			await mount(file, mode, 14, 430);
+			await centerList();
+			const position = () =>
+				browser.executeObsidian((_, selector) => {
+					const strip = document.querySelector<HTMLElement>(selector)!;
+					const pane = strip.closest<HTMLElement>(".cm-scroller, .markdown-preview-view")!;
+					return {
+						x: strip.scrollLeft,
+						end: strip.scrollWidth - strip.clientWidth,
+						y: pane.scrollTop,
+						endY: pane.scrollHeight - pane.clientHeight,
+					};
+				}, nav);
+			const sweep = async (...ticks: number[]) => {
+				const wheel = browser.action("wheel");
+				for (const deltaY of ticks)
+					wheel.scroll({ origin: $(nav), x: 0, y: 0, deltaX: 0, deltaY, duration: 0 });
+				await wheel.perform();
+			};
+			const initial = await position();
+			expect(initial.end).toBeGreaterThan(150);
+			expect(initial.y).toBeGreaterThan(70);
+			expect(initial.endY - initial.y).toBeGreaterThan(90);
+			await sweep(5000, 52, 49);
+			await browser.waitUntil(async () => Math.abs((await position()).x - initial.end) <= 1);
+			expect((await position()).y).toBe(initial.y);
+			await sweep(-5000, -50, -48, 32);
+			await browser.waitUntil(async () => (await position()).x > 0 && (await position()).x < 90);
+			expect((await position()).y).toBe(initial.y);
+			await sweep(-5000, -54);
+			await browser.waitUntil(async () => (await position()).x === 0);
+			expect((await position()).y).toBe(initial.y);
+			// A quiet gap ends the previous gesture. The next tick at the
+			// edge should scroll the note, not re-arm the hold.
+			await browser.pause(220);
+			await sweep(-53);
+			await browser.waitUntil(async () => (await position()).y < initial.y, {
+				timeoutMsg: "A fresh wheel gesture could not leave the first tab",
+			});
+			const afterLeft = await position();
+			await sweep(5000, 47);
+			await browser.waitUntil(async () => Math.abs((await position()).x - initial.end) <= 1);
+			expect((await position()).y).toBe(afterLeft.y);
+			await browser.pause(220);
+			await sweep(45);
+			await browser.waitUntil(async () => (await position()).y > afterLeft.y, {
+				timeoutMsg: "A fresh wheel gesture could not leave the last tab",
+			});
+			expect((await geometry()).panel).toContain("Panel 1 content");
+		});
+	}
+	it("leaves vertical wheel input native on a tab strip that does not overflow", async function () {
+		const file = "Tab wheel without overflow.md";
+		await seedAndOpenNote(
+			file,
+			deck("nav-wheel-short", 2) + "\n\n" + "A paragraph after the deck.\n\n".repeat(40),
+			{ mode: "preview", overwriteExisting: true },
+		);
+		await mount(file, "preview", 2, 620);
+		expect((await geometry()).overflow).toBe(false);
+		const noteScroll = () =>
+			browser.executeObsidian(
+				(_, selector) => document.querySelector(selector)!.closest(".markdown-preview-view")!.scrollTop,
+				nav,
+			);
+		const before = await noteScroll();
+		await browser
+			.action("wheel")
+			.scroll({ origin: $(nav), x: 0, y: 0, deltaX: 0, deltaY: 50, duration: 0 })
+			.perform();
+		await browser.waitUntil(async () => (await noteScroll()) > before);
 	});
 	it("keeps the jump control reachable with only five long labels in a narrow pane", async function () {
 		const file = "TabNarrow.md";

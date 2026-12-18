@@ -19,6 +19,7 @@ export interface ResponsiveActionStripOptions {
 export interface MountedResponsiveActionStrip {
 	element: HTMLElement;
 	refresh: () => void;
+	openContext: (event: MouseEvent, tab: HTMLButtonElement) => void;
 	isOpen: () => boolean;
 	close: () => void;
 	destroy: () => void;
@@ -345,6 +346,7 @@ export function mountResponsiveActionStrip(
 	return {
 		element: root,
 		refresh,
+		openContext: (event, tab) => menu.openContext(event, tab, getActions()),
 		isOpen: menu.isOpen,
 		close: menu.close,
 		destroy: () => {
