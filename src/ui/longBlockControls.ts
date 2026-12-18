@@ -80,9 +80,8 @@ export function mountLongBlockObserver(
 	});
 }
 
-export function scrollLongBlock(root: HTMLElement, edge: "top" | "bottom"): void {
-	const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-	const behavior: ScrollBehavior = reduce ? "auto" : "smooth";
+export function scrollLongBlock(root: HTMLElement, edge: "top" | "bottom", behavior?: ScrollBehavior): void {
+	behavior ??= root.win.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth";
 	const target = scrollTarget(root);
 	if (target instanceof HTMLElement) {
 		const destination = (): number => {

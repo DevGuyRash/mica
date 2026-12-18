@@ -12,6 +12,8 @@ export interface ResponsiveActionStripOptions {
 	menuOnly?: boolean;
 	preserveFocus?: boolean;
 	reservedWidth?: () => number;
+	/** The actual capped flex surface, when it is smaller than the source view. */
+	surface?: { element: HTMLElement; owner: HTMLElement; limit?: HTMLElement };
 }
 
 export interface MountedResponsiveActionStrip {
@@ -88,6 +90,34 @@ export function observeWidth(target: Element, subscriber: WidthSubscriber): () =
 /** Re-measure every mounted strip after density/theme/tool configuration changes. */
 export function invalidateResponsiveActionStrips(): void {
 	for (const layout of mountedLayouts) layout();
+}
+
+/** Measure the real CSS cap without depending on either the current packed
+ * strip width or a duplicated cap/inset. The sizing class never paints. */
+function surfaceActionWidth(surface: NonNullable<ResponsiveActionStripOptions["surface"]>, host: HTMLElement): number {
+	const { element, limit } = surface;
+	const px = (value: string): number => Number.parseFloat(value) || 0;
+	element.addClass("mica-measure-action-surface");
+	try {
+		const css = element.win.getComputedStyle(element);
+		const chrome =
+			px(css.paddingInlineStart) +
+			px(css.paddingInlineEnd) +
+			px(css.borderInlineStartWidth) +
+			px(css.borderInlineEndWidth);
+		const cap = Math.min(element.getBoundingClientRect().width, limit?.getBoundingClientRect().width ?? Infinity);
+		const gap = px(css.columnGap);
+		let reserved = 0;
+		for (const sibling of element.children) {
+			if (sibling === host || !sibling.getClientRects().length) continue;
+			const style = element.win.getComputedStyle(sibling);
+			reserved +=
+				sibling.getBoundingClientRect().width + px(style.marginInlineStart) + px(style.marginInlineEnd) + gap;
+		}
+		return Math.max(0, cap - chrome - reserved);
+	} finally {
+		element.removeClass("mica-measure-action-surface");
+	}
 }
 
 /** One width-aware action strip. Packing is O(local actions), and the shared
@@ -205,7 +235,10 @@ export function mountResponsiveActionStrip(
 		}
 
 		const gap = Number.parseFloat(getComputedStyle(root).gap) || 0;
-		if (forceMeasure) {
+		// A bounded surface can change by one pixel while a previously
+		// overflowing candidate is hidden. Never substitute More's width
+		// for a hidden button when deciding whether that same button fits.
+		if (forceMeasure || options.surface) {
 			root.addClass("is-measuring");
 			for (const button of directButtons.values()) button.setCssStyles({ display: "inline-flex" });
 			menu.button.setCssStyles({ display: "inline-flex" });
@@ -222,7 +255,9 @@ export function mountResponsiveActionStrip(
 				pinned: action.pinned,
 			});
 		}
-		const available = Math.max(0, options.source.clientWidth - (options.reservedWidth?.() ?? 0));
+		const available = options.surface
+			? surfaceActionWidth(options.surface, parent)
+			: Math.max(0, options.source.clientWidth - (options.reservedWidth?.() ?? 0));
 		const packing = packResponsiveActions(candidates, available, gap, menuWidth, options.menuOnly);
 		const directIds = new Set(packing.direct);
 		overflowIds = new Set(packing.overflow);
@@ -255,6 +290,9 @@ export function mountResponsiveActionStrip(
 		scheduleLayout();
 	};
 	const stopObserving = observeWidth(options.source, scheduleLayout);
+	const surfaceOwner = options.surface?.owner;
+	const stopObservingSurface =
+		surfaceOwner && surfaceOwner !== options.source ? observeWidth(surfaceOwner, scheduleLayout) : undefined;
 	mountedLayouts.add(refresh);
 	refresh();
 
@@ -269,6 +307,7 @@ export function mountResponsiveActionStrip(
 			if (frame !== null) window.cancelAnimationFrame(frame);
 			mountedLayouts.delete(refresh);
 			stopObserving();
+			stopObservingSurface?.();
 			menu.destroy();
 			root.remove();
 		},

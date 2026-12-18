@@ -13,8 +13,11 @@ describe("Scope dock owner labels", function () {
 		);
 		const names = await browser.executeObsidian(
 			(_, selector) =>
-				[...document.querySelectorAll(selector)].map(
-					(card) => card.querySelector(".mica-long-scope-text")?.textContent,
+				[...document.querySelectorAll(selector)].map((card) =>
+					card
+						.querySelector(".mica-long-scope")
+						?.getAttribute("title")
+						?.replace(/^[^·]+ · /, ""),
 				),
 			root,
 		);

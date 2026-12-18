@@ -1115,6 +1115,7 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 }
 
 .mica-long-dock {
+	container: mica-floating-dock / inline-size;
 	position: absolute;
 	inset-inline: max(var(--mica-long-dock-offset), env(safe-area-inset-left, 0px))
 		max(var(--mica-long-dock-offset), env(safe-area-inset-right, 0px));
@@ -1208,30 +1209,21 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 .mica-long-dock > .mica-long-travel > .mica-long-dock-name {
 	display: block;
 }
-/* The scope breadcrumb already names the owner. Keep the separate block
- * name only when Copy has been removed from the user's action layout. */
-.mica-long-dock > .mica-scope-dock > .mica-long-dock-name {
-	display: none;
-}
-.mica-long-dock > .mica-scope-dock {
-	gap: 5px;
-}
-.mica-scope-dock .mica-long-scope-text {
-	display: flex;
-	min-width: 0;
-}
-.mica-scope-parent,
-.mica-scope-leaf {
-	overflow: hidden;
-	text-overflow: ellipsis;
-	white-space: nowrap;
-}
-.mica-scope-parent {
-	flex: 0 1 auto;
-}
-.mica-scope-leaf {
+/* Keep owner context in the floating dock without reserving a long action label. */
+.mica-long-dock > .mica-long-travel > .mica-status-cluster {
 	flex: 0 0 auto;
-	max-inline-size: 8rem;
+}
+
+.mica-long-dock > .mica-long-travel > .mica-long-dock-name {
+	flex: 0 0 auto;
+	min-inline-size: 0;
+	max-inline-size: 6rem;
+}
+
+@container mica-floating-dock (max-width:26rem) {
+	.mica-long-dock > .mica-long-travel > .mica-long-dock-name {
+		display: none;
+	}
 }
 
 .mica-long-jumps {
@@ -1298,10 +1290,14 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 	font-size: var(--font-ui-smaller);
 }
 
-.mica-long-scope-text,
 .mica-source-dock-target-text {
 	overflow: hidden;
 	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.mica-long-scope {
+	min-inline-size: var(--mica-long-dock-control-size);
 	white-space: nowrap;
 }
 
@@ -1856,11 +1852,37 @@ body.mica-animate .mica-chip.mica-pulse .mica-chip-icon {
 	transition: opacity 120ms ease;
 }
 .mica-head.is-pinned,
+.mica-head.mica-has-inline-actions,
 .mica:hover .mica-head,
 .mica:focus-within .mica-head {
 	pointer-events: auto;
 	opacity: 1;
 }
+/* Keep the shared primary actions visible even when the rest of the header is hover-only. */
+@media (hover: hover) and (pointer: fine) {
+	.mica:not(:hover):not(:focus-within)
+		.mica-head.mica-has-inline-actions:not(.is-pinned)
+		> :not(.mica-long-head-slot),
+	.mica:not(:hover):not(:focus-within)
+		.mica-head.mica-has-inline-actions:not(.is-pinned)
+		.mica-long-head-slot
+		> .mica-long-travel
+		> :not(.mica-block-primary-actions) {
+		opacity: 0;
+		pointer-events: none;
+	}
+}
+
+.mica-inline-actions-no-header {
+	display: flex;
+	justify-content: flex-end;
+	padding: 2px 6px;
+}
+
+.mica-inline-actions-no-header:empty {
+	display: none;
+}
+
 .mica-head-btn {
 	display: inline-flex;
 	align-items: center;
@@ -5256,4 +5278,70 @@ button.mica-vrow-gap:hover {
 .mica-long-dock-verb {
 	flex: 0 0 auto;
 	font-weight: 600;
+}
+
+.mica-block-primary-actions {
+	display: inline-flex;
+	align-items: center;
+	flex: 0 0 auto;
+	gap: var(--mica-long-dock-gap);
+}
+
+.mica-block-primary-actions[hidden],
+.mica-block-primary-actions [hidden],
+.mica-side-nested[hidden],
+.mica-tab-switcher[hidden] {
+	display: none;
+}
+
+/* A short active tab must still leave space for the optional nested rail. */
+.mica-side-index.has-mica-nested-index > .mica-tab-nav-outer {
+	min-block-size: min(16rem, 40dvh);
+}
+
+.mica-side-nested {
+	flex: 0 1 auto;
+	min-block-size: 0;
+	max-block-size: 50%;
+	overflow: auto;
+	padding: 4px;
+	border-top: 1px solid var(--mica-border);
+	font-size: var(--font-ui-smaller);
+}
+
+.mica-side-nested ul {
+	list-style: none;
+	margin: 0;
+	padding-inline-start: 8px;
+	border-inline-start: 1px solid var(--mica-border);
+}
+
+.mica-side-nested summary {
+	padding-block: 4px;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+}
+
+.mica-side-nested-tab {
+	display: inline-flex;
+	justify-content: start;
+	text-align: start;
+	white-space: normal;
+	overflow-wrap: anywhere;
+	max-inline-size: 100%;
+	min-block-size: 28px;
+}
+
+@media (pointer: coarse) {
+	.mica-side-nested summary,
+	.mica-side-nested-tab {
+		min-block-size: 40px;
+	}
+}
+
+/* The shared packer measures the max-width of the actual surface, rather than
+ * its current shrink-to-fit content or the uncapped editor/reading pane. */
+.mica-long-dock > .mica-long-travel.mica-measure-action-surface,
+.mica-source-dock.mica-measure-action-surface {
+	width: 100%;
 }

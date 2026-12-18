@@ -223,13 +223,12 @@ describe("Mica traveling navigation", function () {
 					await $(picker).waitForDisplayed();
 					return action;
 				};
-				if (mode === "preview") {
-					await overflow.waitForDisplayed();
-					expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain(
+				if (await overflow.isDisplayed()) {
+					expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).not.toContain(
 						"jump-bottom",
 					);
-					expect(await $(dock + ' [data-mica-action="jump-bottom"]').isExisting()).toBe(false);
 				}
+				await $(dock + ' [data-mica-action="jump-bottom"]').waitForDisplayed();
 				const opener = await open();
 				await browser.keys("Escape");
 				await $(picker).waitForExist({ reverse: true });
@@ -262,16 +261,16 @@ describe("Mica traveling navigation", function () {
 					await $(dock).waitForDisplayed();
 					expect(await $(block).getAttribute("data-mica-long-placement")).toBe("middle");
 					await direct.waitForDisplayed();
-					expect(await $(dock + ' [data-mica-action="jump-bottom"]').isExisting()).toBe(false);
-					expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).toContain(
+					await $(dock + ' [data-mica-action="jump-bottom"]').waitForDisplayed();
+					expect((await overflow.getAttribute("data-mica-overflow-actions"))?.split(" ")).not.toContain(
 						"jump-bottom",
 					);
 					await browser.executeObsidian((_, selector) => {
 						document.querySelector<HTMLElement>(selector)!.style.width = "320px";
 					}, block);
 					await scrollMiddle();
-					await overflow.waitForDisplayed();
-					expect(await overflow.getAttribute("data-mica-overflow-actions")).not.toContain("all-tabs");
+					if (await overflow.isDisplayed())
+						expect(await overflow.getAttribute("data-mica-overflow-actions")).not.toContain("all-tabs");
 					await direct.click();
 					const menuText = () =>
 						browser.executeObsidian(() => {
