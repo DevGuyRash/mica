@@ -120,8 +120,7 @@ Both are verified. Existing immutable releases are never rewritten or claimed
 to have new workflow provenance. A prepared workflow does not prove a genuine
 attestation exists or that Obsidian accepts it. Preserve conflicting reports,
 inspect the latest applicable run, and diagnose failures without weakening
-checks. Require completed Community release acceptance before installation or
-activation. Users update via Community plugins' **Check for updates**.
+checks. Require a completed full review for Community directory acceptance. For private installation or activation, follow the product repository’s documented installation policy. Community directory users update via Community plugins’ **Check for updates**.
 
 ## References
 
