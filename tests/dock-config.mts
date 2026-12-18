@@ -1,9 +1,5 @@
 import assert from "node:assert/strict";
-import {
-	DEFAULT_DOCK_ACTION_LAYOUT,
-	isStockDockActionLayout,
-	normalizeDockActionLayout,
-} from "../src/ui/dockConfig.ts";
+import { DEFAULT_DOCK_ACTION_LAYOUT, normalizeDockActionLayout } from "../src/ui/dockConfig.ts";
 import {
 	automaticDockBoundary,
 	compactDockTargetLabel,
@@ -35,17 +31,6 @@ assert.deepEqual(normalizeDockActionLayout([], true), []);
 const epochOneStock = [...legacyDock, "all-tabs"];
 const savedStock = normalizeDockActionLayout(epochOneStock);
 assert.deepEqual(savedStock, epochOneStock, "saved stock keeps exactly its membership and order");
-assert.ok(isStockDockActionLayout(savedStock), "0.4.2 stock receives compact presentation without gaining actions");
-assert.ok(isStockDockActionLayout(DEFAULT_DOCK_ACTION_LAYOUT));
-assert.ok(!isStockDockActionLayout([...savedStock].reverse()));
-assert.ok(
-	isStockDockActionLayout(normalizeDockActionLayout(legacyDock)),
-	"disabling both navigators leaves packing alone",
-);
-for (const navigator of ["all-tabs", "navigator"] as const) {
-	assert.ok(isStockDockActionLayout(DEFAULT_DOCK_ACTION_LAYOUT.filter((id) => id !== navigator)));
-}
-assert.ok(!isStockDockActionLayout(savedStock.filter((id) => id !== "undo")));
 
 const leaf = (text: string): MicaNode => ({ kind: "leaf", text, is_code: false });
 const container = (name: string, title: string, children: MicaNode[]): MicaNode => ({

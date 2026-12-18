@@ -132,10 +132,14 @@ export function mountResponsiveActionStrip(
 	let overflowIds = new Set<string>();
 	let frame: number | null = null;
 	let destroyed = false;
+	const measuredWidths = new Map<string, number>();
+	let measuredMenuWidth = 0;
 	let forceMeasure = true;
 	let attachmentRetries = 0;
 	let settlePasses = 2;
 	const initialActions = [...getActions()];
+	const canBeDirect = (action: ActionSpec): boolean =>
+		Boolean(action.pinned || (!options.menuOnly && !action.overflowOnly && action.directPriority !== undefined));
 
 	const menu = mountActionMenu(
 		root,
@@ -194,16 +198,12 @@ export function mountResponsiveActionStrip(
 	// attached. Wide strips start with their direct actions and no ellipsis;
 	// menu-only strips start with only their menu. The measured pass can then
 	// move actions without a transient missing-controls state.
-	overflowIds = new Set(
-		options.menuOnly
-			? initialActions.map((action) => action.id)
-			: initialActions.filter((action) => action.overflowOnly).map((action) => action.id),
-	);
+	overflowIds = new Set(initialActions.filter((action) => !canBeDirect(action)).map((action) => action.id));
 	for (const action of initialActions) {
-		if (action.overflowOnly || (action.directPriority === undefined && !action.pinned)) continue;
+		if (!canBeDirect(action)) continue;
 		const button = ensureButton(action);
 		paintState(button, action);
-		button.style.display = options.menuOnly ? "none" : "inline-flex";
+		button.setCssStyles({ display: "inline-flex" });
 	}
 	menu.button.style.display = overflowIds.size ? "inline-flex" : "none";
 	menu.button.dataset.micaOverflowActions = [...overflowIds].join(" ");
@@ -222,34 +222,46 @@ export function mountResponsiveActionStrip(
 			return;
 		}
 		attachmentRetries = 0;
+		const focused = root.doc.activeElement;
+		const focusedButton = focused?.parentElement === root ? focused : null;
+		const groupedTrigger = menu.isOpen() ? root.querySelector('button[aria-expanded="true"]') : null;
 		const actions = [...getActions()];
 		const liveIds = new Set(actions.map((action) => action.id));
 		for (const [id, button] of directButtons) {
 			if (liveIds.has(id)) continue;
 			button.remove();
 			directButtons.delete(id);
+			measuredWidths.delete(id);
 		}
-		for (const action of actions) {
-			if (action.overflowOnly || (action.directPriority === undefined && !action.pinned)) continue;
-			paintState(ensureButton(action), action);
+		// New availability can insert an action ahead of existing controls.
+		let anchor = menu.button;
+		for (let index = actions.length - 1; index >= 0; index--) {
+			const action = actions[index];
+			if (!canBeDirect(action)) continue;
+			if (!directButtons.has(action.id)) forceMeasure = true;
+			const button = ensureButton(action);
+			paintState(button, action);
+			if (button.nextElementSibling !== anchor) root.insertBefore(button, anchor);
+			anchor = button;
 		}
 
 		const gap = Number.parseFloat(getComputedStyle(root).gap) || 0;
 		// A bounded surface can change by one pixel while a previously
 		// overflowing candidate is hidden. Never substitute More's width
 		// for a hidden button when deciding whether that same button fits.
-		if (forceMeasure || options.surface) {
+		if (forceMeasure || options.surface || !measuredMenuWidth) {
 			root.addClass("is-measuring");
 			for (const button of directButtons.values()) button.setCssStyles({ display: "inline-flex" });
 			menu.button.setCssStyles({ display: "inline-flex" });
+			measuredMenuWidth = menu.button.getBoundingClientRect().width;
+			for (const [id, button] of directButtons) measuredWidths.set(id, button.getBoundingClientRect().width);
 		}
-		const menuWidth = menu.button.getBoundingClientRect().width || menu.button.offsetWidth || 30;
+		const menuWidth = measuredMenuWidth || 30;
 		const candidates: ResponsiveActionCandidate[] = [];
 		for (const action of actions) {
-			const button = directButtons.get(action.id);
 			candidates.push({
 				id: action.id,
-				width: button?.getBoundingClientRect().width || button?.offsetWidth || menuWidth,
+				width: measuredWidths.get(action.id) || menuWidth,
 				directPriority: action.directPriority,
 				overflowOnly: action.overflowOnly,
 				pinned: action.pinned,
@@ -260,6 +272,8 @@ export function mountResponsiveActionStrip(
 			: Math.max(0, options.source.clientWidth - (options.reservedWidth?.() ?? 0));
 		const packing = packResponsiveActions(candidates, available, gap, menuWidth, options.menuOnly);
 		const directIds = new Set(packing.direct);
+		const previousOverflow = overflowIds;
+		const previousOrder = [...previousOverflow];
 		overflowIds = new Set(packing.overflow);
 		for (const [id, button] of directButtons) button.style.display = directIds.has(id) ? "inline-flex" : "none";
 		menu.button.style.display = overflowIds.size ? "inline-flex" : "none";
@@ -271,6 +285,38 @@ export function mountResponsiveActionStrip(
 		menu.button.dataset.micaOverflowActions = packing.overflow.join(" ");
 		root.toggleClass("has-overflow", overflowIds.size > 0);
 		root.removeClass("is-measuring");
+		// The pinned controls and More themselves may exceed an unusually
+		// narrow dock. Keep them reachable on another line rather than clipping.
+		options.surface?.element.toggleClass(
+			"mica-action-surface-stacked",
+			overflowIds.size > 0 && available < menuWidth,
+		);
+		const overflowChanged =
+			previousOverflow.size !== overflowIds.size ||
+			packing.overflow.some((id, index) => previousOrder[index] !== id);
+		const visibleButton = (element: Element | null | undefined): boolean =>
+			Boolean(element?.isConnected && element.getClientRects().length && !element.hasAttribute("disabled"));
+		const focusFallback = (): HTMLElement | undefined => {
+			if (visibleButton(menu.button)) return menu.button;
+			let first: HTMLButtonElement | undefined;
+			for (const id of packing.direct) {
+				const button = directButtons.get(id);
+				if (!button || !visibleButton(button)) continue;
+				if (previousOverflow.has(id)) return button;
+				first ??= button;
+			}
+			return (
+				first ??
+				[...(options.surface?.element.querySelectorAll<HTMLButtonElement>("button") ?? [])].find(visibleButton)
+			);
+		};
+		if (groupedTrigger === menu.button && overflowChanged) menu.close(focusFallback());
+		// A direct group's choices are independent of its launcher moving to
+		// More. Keep its menu open; Escape still returns to the visible launcher.
+		else if (!groupedTrigger && focusedButton && !visibleButton(focusedButton))
+			focusFallback()?.focus({ preventScroll: true });
+		else if (!groupedTrigger && focusedButton?.instanceOf(HTMLElement) && root.doc.activeElement !== focusedButton)
+			focusedButton.focus({ preventScroll: true });
 		forceMeasure = false;
 		// A second connected pass catches fonts/theme rules that settle after the
 		// widget was mounted without waiting for user interaction.
@@ -308,6 +354,7 @@ export function mountResponsiveActionStrip(
 			mountedLayouts.delete(refresh);
 			stopObserving();
 			stopObservingSurface?.();
+			options.surface?.element.removeClass("mica-action-surface-stacked");
 			menu.destroy();
 			root.remove();
 		},

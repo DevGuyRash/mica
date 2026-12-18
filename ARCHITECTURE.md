@@ -273,6 +273,10 @@ stale source.
 Dock action order, target mode, and floating surface are settings-backed. The
 rendered and raw-source presenters share action IDs, scope labels, clipboard
 projection, and pin state even though CodeMirror requires its own DOM host.
+The traveling docks reserve their primary controls and send only eligible
+actions that cannot fit to More. The shared strip uses the actual capped
+surface width, retains configured action order and packing priorities, and
+reflows the primary controls and More when they cannot share one row.
 Theme/frosted/accent/custom treatments resolve through documented
 `--mica-long-dock-*` variables and apply only while controls float.
 

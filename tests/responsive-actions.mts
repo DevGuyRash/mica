@@ -50,4 +50,27 @@ assert.deepEqual(packResponsiveActions(reordered, 62, 2, 30), {
 	overflow: ["delete", "edit"],
 });
 
+const mixed: ResponsiveActionCandidate[] = [
+	{ id: "late", width: 34, directPriority: 3 },
+	{ id: "pinned", width: 24, pinned: true },
+	{ id: "high", width: 30, directPriority: 0 },
+	{ id: "middle", width: 22, directPriority: 1 },
+];
+assert.deepEqual(packResponsiveActions(mixed, 116, 2, 24), {
+	direct: ["late", "pinned", "high", "middle"],
+	overflow: [],
+});
+assert.deepEqual(packResponsiveActions(mixed, 115, 2, 24), {
+	direct: ["pinned", "high", "middle"],
+	overflow: ["late"],
+});
+assert.deepEqual(packResponsiveActions(mixed, 90, 2, 24), {
+	direct: ["pinned", "high"],
+	overflow: ["late", "middle"],
+});
+assert.deepEqual(packResponsiveActions(mixed, 500, 2, 24, true), {
+	direct: ["pinned"],
+	overflow: ["late", "high", "middle"],
+});
+
 console.log("RESPONSIVE ACTIONS OK");

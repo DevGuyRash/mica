@@ -44,7 +44,6 @@ import type { WorkingCopyProvider } from "./versionsModal";
 import { revertBlockToHead, saveBlockVersion } from "./versionActions";
 import {
 	DEFAULT_DOCK_ACTION_LAYOUT,
-	isStockDockActionLayout,
 	DOCK_ACTION_OPTIONS,
 	type DockActionId,
 	type DockCopyTargetMode,
@@ -4352,7 +4351,7 @@ function renderFooter(root: HTMLElement, ctx: RenderCtx, chip?: ChipInfo): Foote
 		() => void revertBlockToHead(p, chip.file, chip.blockId, versionMutationBridge(chip)),
 	);
 	cluster.createDiv({ cls: "mica-footer-spacer" });
-	if (p.settings.showVersionChip) renderVersionChip(cluster, ctx, chip, revert);
+	if (p.settings.showVersionChip) renderVersionChip(root, cluster, ctx, chip, revert);
 	// A full reset belongs with version history, not between Save and the
 	// local Undo/Redo pair. Moving the existing node preserves its listeners
 	// while keeping one command instance throughout the traveling cluster.
@@ -4655,7 +4654,6 @@ function mountLongBlockStatus(
 
 	const actionLayout = ctx.dockActionLayout ?? DEFAULT_DOCK_ACTION_LAYOUT;
 	const layout = new Set(actionLayout);
-	const defaults = isStockDockActionLayout(actionLayout);
 	const optionalActions = new Map<DockActionId, HTMLElement>();
 	for (const element of travel.querySelectorAll<HTMLElement>("[data-mica-dock-action]")) {
 		const id = element.dataset.micaDockAction as DockActionId | undefined;
@@ -4756,7 +4754,6 @@ function mountLongBlockStatus(
 						label: element.getAttribute("aria-label") ?? definition.label,
 						icon: definition.icon,
 						directPriority: (jump ? 0 : Math.min(4, index + 1)) as 0 | 1 | 2 | 3 | 4,
-						overflowOnly: defaults && id !== "save" && !jump,
 						danger: id === "revert",
 						disabled: element.instanceOf(HTMLButtonElement) ? element.disabled : false,
 						run: () => element.click(),
@@ -4862,7 +4859,13 @@ function mountLongBlockStatus(
 	mountLongBlockObserver(root, header, footer.bar, mode, ctx.component, place);
 }
 
-function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, revert: HTMLButtonElement): void {
+function renderVersionChip(
+	root: HTMLElement,
+	bar: HTMLElement,
+	ctx: RenderCtx,
+	chip: ChipInfo,
+	revert: HTMLButtonElement,
+): void {
 	const p = chip.plugin;
 	const btn = bar.createEl("button", {
 		cls: "clickable-icon mica-chip",
@@ -4964,7 +4967,7 @@ function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, rev
 							? "Changed"
 							: "Up to date",
 			);
-			const floating = btn.closest<HTMLElement>(".mica")?.dataset.micaLongPlacement === "middle";
+			const floating = root.dataset.micaLongMode === "contextual" && root.dataset.micaLongPlacement === "middle";
 			revert.hidden = floating || !exactDirty;
 			revert.dataset.micaDockAvailable = String(exactDirty);
 			count.setText(String(n));
@@ -4985,7 +4988,7 @@ function renderVersionChip(bar: HTMLElement, ctx: RenderCtx, chip: ChipInfo, rev
 			btn.setAttr("aria-label", "Version history unavailable — a history object may be missing or corrupt.");
 			btn.addClass("is-dirty");
 		}
-		btn.closest(".mica")?.dispatchEvent(new CustomEvent("mica-dock-status-change"));
+		root.dispatchEvent(new CustomEvent("mica-dock-status-change"));
 	};
 	void refresh();
 	let pulseTimer = 0;

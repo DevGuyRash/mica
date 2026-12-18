@@ -109,7 +109,7 @@ export function mountActionMenu(
 	button: HTMLButtonElement;
 	openGroup: (anchor: HTMLButtonElement, actions: readonly ActionSpec[]) => void;
 	isOpen: () => boolean;
-	close: () => void;
+	close: (fallback?: HTMLElement) => void;
 	destroy: () => void;
 } {
 	const button = parent.createEl("button", {
@@ -166,17 +166,26 @@ export function mountActionMenu(
 		current.hide();
 		closeState(current);
 	};
-	const close = (): void => {
+	const close = (fallback?: HTMLElement): void => {
 		const anchor = trigger;
 		hide();
 		// A resize can pack a direct group away without detaching its button.
-		const target = anchor.isConnected && anchor.getClientRects().length ? anchor : button;
-		if (target.isConnected) target.focus({ preventScroll: true });
+		const target = [anchor, fallback, button].find(
+			(element) => element?.isConnected && element.getClientRects().length,
+		);
+		target?.focus({ preventScroll: true });
 	};
 	const open = (anchor: HTMLButtonElement, actions: readonly ActionSpec[], event?: MouseEvent): void => {
 		window.clearTimeout(openTimer);
 		window.clearTimeout(leaveTimer);
-		if (destroyed || !anchor.isConnected || !actions.length || (menu && trigger === anchor)) return;
+		if (
+			destroyed ||
+			!anchor.isConnected ||
+			(anchor === button && !anchor.getClientRects().length) ||
+			!actions.length ||
+			(menu && trigger === anchor)
+		)
+			return;
 		hide();
 		releaseMenuKeys();
 		const current = new StripMenu();

@@ -1236,6 +1236,7 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 .mica-long-responsive-host {
 	display: flex;
 	align-items: center;
+	flex: 0 0 auto;
 	min-width: 0;
 }
 
@@ -4814,6 +4815,7 @@ body.mica-outlines .mica:not([data-mica-outline="off"]) .mica-region,
 .mica-source-dock-responsive-host {
 	display: flex;
 	align-items: center;
+	flex: 0 0 auto;
 	min-width: 0;
 }
 
@@ -5339,9 +5341,15 @@ button.mica-vrow-gap:hover {
 	}
 }
 
-/* The shared packer measures the max-width of the actual surface, rather than
- * its current shrink-to-fit content or the uncapped editor/reading pane. */
+/* Only when even More and the pinned controls do not fit on one line. */
+.mica-long-dock > .mica-long-travel.mica-action-surface-stacked,
+.mica-source-dock.mica-action-surface-stacked {
+	flex-wrap: wrap;
+}
+
+/* Measure the actual width of a single row, even if the current dock wraps. */
 .mica-long-dock > .mica-long-travel.mica-measure-action-surface,
 .mica-source-dock.mica-measure-action-surface {
 	width: 100%;
+	flex-wrap: nowrap;
 }

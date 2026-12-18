@@ -9,6 +9,84 @@ const PANEL = '.mica-navpop[aria-label="Block navigator"]';
 describe("Touch qualification: startup and navigation", function () {
 	before(assertPhoneViewport);
 
+	it("reaches a real dirty-block action through the traveling More menu by trusted touch", async function () {
+		const note = "Mobile More restores a dirty block.md";
+		const id = crypto.randomUUID();
+		const source = [
+			"---",
+			'mica-id: "' + crypto.randomUUID() + '"',
+			"---",
+			"",
+			"```mica id=" + id,
+			...Array.from({ length: 110 }, (_, i) => "Original passage " + i + ".\n"),
+			"```",
+			"",
+			...Array.from({ length: 20 }, (_, i) => "After the block " + i + ".\n"),
+		].join("\n");
+		await browser.executeObsidian(
+			async ({ app }, path, text) => {
+				const host = app as unknown as {
+					plugins: { getPlugin(id: string): { settings: { autoSnapshotEnabled: boolean } } };
+				};
+				host.plugins.getPlugin("mica").settings.autoSnapshotEnabled = false;
+				const file = await app.vault.create(path, text);
+				await window.mica.versionsSnapshot(path);
+				await app.vault.modify(file, text.replace("Original passage 0.", "Changed passage 0."));
+			},
+			note,
+			source,
+		);
+		await seedAndOpenNote(note, source, { mode: "preview" });
+		const selector = '[data-mobile-qualification="dirty-more"]';
+		await browser.waitUntil(() =>
+			browser.executeObsidian(({ app, obsidian }, path) => {
+				const view = app.workspace.getActiveViewOfType(obsidian.MarkdownView);
+				const card = view?.containerEl.querySelector<HTMLElement>(".markdown-reading-view .mica");
+				const pane = card?.closest<HTMLElement>(".markdown-preview-view");
+				if (view?.file?.path !== path || !card || !pane || card.clientHeight < 1600) return false;
+				card.dataset.mobileQualification = "dirty-more";
+				pane.scrollTop += card.getBoundingClientRect().top - pane.getBoundingClientRect().top + 900;
+				pane.dispatchEvent(new Event("scroll"));
+				return true;
+			}, note),
+		);
+		const dock = selector + " .mica-long-dock";
+		const more = $(dock + ' .mica-long-responsive-actions [data-mica-responsive-role="overflow"]');
+		await browser.executeObsidian((_, root) => {
+			document.querySelector<HTMLElement>(root)!.style.inlineSize = "245px";
+		}, dock);
+		await browser.waitUntil(
+			async () =>
+				(await more.isDisplayed()) &&
+				Boolean((await more.getAttribute("data-mica-overflow-actions"))?.split(" ").includes("revert")),
+		);
+		await browser.execute(
+			(button) => {
+				button.addEventListener(
+					"pointerdown",
+					(event) => {
+						button.dataset.micaTestTrustedTouch = String(event.isTrusted && event.pointerType === "touch");
+					},
+					{ once: true },
+				);
+			},
+			await more.getElement(),
+		);
+		await tap(more, "More on the dirty block", true);
+		expect(await more.getAttribute("data-mica-test-trusted-touch")).toBe("true");
+		await tapMenuItem("Revert all block changes to HEAD");
+		await browser.waitUntil(
+			async () =>
+				(await browser.executeObsidian(({ app }, path) => app.vault.adapter.read(path), note)) === source,
+		);
+		await browser.executeObsidian(({ app }) => {
+			const host = app as unknown as {
+				plugins: { getPlugin(id: string): { settings: { autoSnapshotEnabled: boolean } } };
+			};
+			host.plugins.getPlugin("mica").settings.autoSnapshotEnabled = true;
+		});
+	});
+
 	for (const mode of ["preview", "live"] as const) {
 		it(`renders real ${mode} and reaches an overflowed tab with touch`, async function () {
 			const note = `Mobile-deck-${mode}.md`;
