@@ -327,7 +327,7 @@ export async function publishRelease(receipt, host, immutableSettingConfirmed) {
 		]);
 	}
 	const scope = ["--repo", receipt.repository];
-	const notes = `Source: ${receipt.source}\nWorkflow validation: ${receipt.workflowRun || "See retained validation evidence"}\nCommunity preview: ${receipt.preview ? `${receipt.preview} ${receipt.previewReport}` : "Not supplied; published-release review is pending"}\nAdditional qualification: ${receipt.qualificationReport || "No external qualification report supplied"}\n\n${ASSETS.map((name) => `${name}: sha256:${receipt.assets[name].sha256}`).join("\n")}\n\nInstallation/activation remains subject to the completed Obsidian full release review.`;
+	const notes = `Source: ${receipt.source}\nWorkflow validation: ${receipt.workflowRun || "See retained validation evidence"}\nCommunity preview: ${receipt.preview ? `${receipt.preview} ${receipt.previewReport}` : "Not supplied; published-release review is pending"}\nAdditional qualification: ${receipt.qualificationReport || "No external qualification report supplied"}\n\n${ASSETS.map((name) => `${name}: sha256:${receipt.assets[name].sha256}`).join("\n")}\n\nObsidian Community directory acceptance requires the completed full release review. For private installation, follow this project's documented installation policy.`;
 	await host.gh([
 		"release",
 		"create",

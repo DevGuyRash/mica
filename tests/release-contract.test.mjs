@@ -172,6 +172,10 @@ test("publisher uploads exactly three assets to a draft before publishing and ve
 		["create", "upload", "edit", "verify", "verify-asset", "verify-asset", "verify-asset"],
 	);
 	assert.ok(commands[0].includes("--draft"));
+	const notes = commands[0][commands[0].indexOf("--notes") + 1];
+	assert.match(notes, /Obsidian Community directory acceptance requires the completed full release review/);
+	assert.match(notes, /For private installation, follow this project's documented installation policy/);
+	assert.doesNotMatch(notes, /Installation\/activation remains subject/);
 	assert.equal(commands[1].filter((arg) => arg.startsWith("release/")).length, 3);
 	assert.ok(!commands.flat().includes("--clobber"));
 	assert.ok(host.calls.some((args) => args[0] === "download-and-hash"));

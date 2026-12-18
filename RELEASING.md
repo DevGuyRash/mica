@@ -295,19 +295,11 @@ attestations. GitHub's immutable `release/v0.2` attestations bind the tag, commi
 and asset digests; they do not establish SLSA workflow build provenance. Keep
 unverified build-provenance claims explicit.
 
-WHEN installing or activating an update THEN you SHALL first require the
-published version's completed full Obsidian release review with zero errors and
-every warning fixed or justified by a reviewed necessity, plus passing release
-and asset integrity checks.
+WHEN installing an update privately from GitHub THEN you SHALL require recorded technical qualification, the verified signed source, verified build provenance and passing immutable release and asset integrity checks. Install those exact assets rather than a development symlink into a clean vault first and smoke-test block creation, tabs, grids, editing, the versions timeline, restore, and the CLI before changing a live vault. Pending Obsidian Community review does not block this private installation path.
 
-WHEN these gates pass THEN, within the user's authorized scope, install verified
-assets rather than a development symlink into a clean vault and smoke-test block
-creation, tabs, grids, editing, the versions timeline, restore, and the CLI.
+WHEN delivering a release through the Obsidian Community directory THEN you SHALL require its completed full Obsidian release review with zero errors and every warning fixed or justified by a reviewed necessity. A private installation does not establish Community acceptance.
 
-WHEN GitHub and Obsidian verification disagree THEN you SHALL preserve both
-reports, release protections and published assets and stop affected delivery
-pending diagnosis. Never fabricate provenance or weaken checks to force agreement.
-Record build, publication, installation, activation and directory review separately.
+WHEN GitHub and Obsidian verification disagree THEN you SHALL preserve both reports, release protections and published assets and stop the affected delivery path pending diagnosis. Never fabricate provenance or weaken checks to force agreement. Record build, publication, installation, activation and directory review separately.
 
 ## 6. Submit and observe
 
