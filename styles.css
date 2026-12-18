@@ -1261,16 +1261,6 @@ body.mica-dnd-active .mica-responsive-actions.mica-entity-strip > button {
 	height: var(--mica-long-dock-control-size);
 }
 
-.mica-long-copy {
-	flex: 0 0 auto;
-	width: var(--mica-long-dock-control-size);
-	height: var(--mica-long-dock-control-size);
-}
-
-.mica-long-copy[hidden] {
-	display: none;
-}
-
 .mica-long-copy-scope,
 .mica-source-dock-scope {
 	display: inline-flex;
@@ -5249,4 +5239,21 @@ button.mica-vrow-gap:hover {
 	.mica-comparison-bar {
 		gap: 6px;
 	}
+}
+
+.mica-long-navigate {
+	display: inline-flex;
+	flex: 0 0 auto;
+	align-items: center;
+	gap: 4px;
+	width: max-content;
+	min-width: var(--mica-long-dock-control-size);
+	min-height: var(--mica-long-dock-control-size);
+	padding-inline: 6px;
+	font-size: var(--font-ui-smaller);
+}
+
+.mica-long-dock-verb {
+	flex: 0 0 auto;
+	font-weight: 600;
 }

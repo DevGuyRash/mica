@@ -4,7 +4,7 @@ import type { VersionScope } from "./versionScopeCore";
 
 type PickerChoice =
 	| { kind: "resume"; label: string }
-	| { kind: "copy"; label: string; target: "tab" | "tabs" | "block" }
+	| { kind: "copy"; label: string; target: "current" | "tab" | "tabs" | "block" }
 	| { kind: "scope"; label: string; scope: VersionScope };
 
 /** Searchable structural scope chooser. Selecting a scope pins it; the first
@@ -14,8 +14,9 @@ export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
 	constructor(
 		app: App,
 		private readonly controller: DockTargetController,
-		private readonly copy: (target: "tab" | "tabs" | "block") => void,
+		private readonly copy: (target: "current" | "tab" | "tabs" | "block") => void,
 		private readonly closeCallback: () => void,
+		private readonly includeCurrent = false,
 	) {
 		super(app);
 		const current = controller.current();
@@ -36,6 +37,9 @@ export class DockScopePicker extends FuzzySuggestModal<PickerChoice> {
 			scope,
 		}));
 		const choices: PickerChoice[] = [
+			...(this.includeCurrent
+				? [{ kind: "copy" as const, target: "current" as const, label: "Copy current target" }]
+				: []),
 			{
 				kind: "resume",
 				label:

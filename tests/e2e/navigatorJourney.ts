@@ -28,10 +28,36 @@ export const NESTED = [
 	"tab: Empty",
 ];
 
+export async function expectNavigateGeometry(dock: string, touch = false): Promise<void> {
+	const actual = await browser.executeObsidian((_, selector) => {
+		const owner = document.querySelector(selector);
+		const nav = owner?.querySelector('[data-mica-action="navigate"]');
+		const label = nav?.querySelector(".mica-long-dock-verb")?.getBoundingClientRect();
+		const chevron = nav?.querySelector(".mica-long-scope-chevron")?.getBoundingClientRect();
+		const button = nav?.getBoundingClientRect();
+		const copy = owner?.querySelector(".mica-long-scope")?.getBoundingClientRect();
+		if (!button || !label || !chevron) return null;
+		const fits = (rect: DOMRect) =>
+			rect.width > 0 && rect.left >= button.left - 0.5 && rect.right <= button.right + 0.5;
+		return {
+			contentFits: fits(label) && fits(chevron),
+			separateFromCopy: !copy?.width || copy.right <= button.left + 0.5 || copy.left >= button.right - 0.5,
+			height: button.height,
+			touchWidth: button.width >= 40,
+		};
+	}, dock);
+	expect(actual?.contentFits).toBe(true);
+	expect(actual?.separateFromCopy).toBe(true);
+	if (touch) {
+		expect(actual?.height ?? 0).toBeGreaterThanOrEqual(40);
+		expect(actual?.touchWidth).toBe(true);
+	}
+}
+
 export async function exerciseTravelingNavigator(journey: "desktop" | "direct-touch" | "packed-touch"): Promise<void> {
 	const phone = journey !== "desktop";
 	const packed = journey === "packed-touch";
-	const dockActions = packed ? [...DEFAULT_DOCK_ACTION_LAYOUT, "navigator"] : ["navigator"];
+	const dockActions = packed ? [...DEFAULT_DOCK_ACTION_LAYOUT] : ["navigator"];
 	type Host = {
 		plugins: { getPlugin(id: string): { settings: { dockActionLayout: string[] } } };
 		vault: { getConfig(key: string): boolean; setConfig(key: string, value: boolean): void };
@@ -83,13 +109,13 @@ export async function exerciseTravelingNavigator(journey: "desktop" | "direct-to
 				scroll.clientHeight / 2;
 			scroll.dispatchEvent(new Event("scroll"));
 		}, block);
-		const dock = '[data-navigator-test="travel"] .mica-live-long-dock-portal .mica-long-responsive-host';
-		const direct = $(dock + ' [data-mica-action="navigator"]');
+		const dock =
+			'[data-navigator-test="travel"] .mica-live-long-dock-portal .mica-long-dock > .mica-long-travel:not(.is-jumps-only)';
+		const direct = $(dock + ' [data-mica-action="navigate"]');
 		const more = $(dock + ' [data-mica-responsive-role="overflow"]');
 		await browser.waitUntil(
 			async () =>
-				(await $(block).getAttribute("data-mica-long-placement")) === "middle" &&
-				((await direct.isDisplayed()) || (await more.isDisplayed())),
+				(await $(block).getAttribute("data-mica-long-placement")) === "middle" && (await direct.isDisplayed()),
 			{ timeoutMsg: "The traveling dock with Object navigator never became available" },
 		);
 		const setPhoneChrome = async (floating: boolean, hidden: boolean): Promise<void> => {
@@ -171,16 +197,10 @@ export async function exerciseTravelingNavigator(journey: "desktop" | "direct-to
 			return null;
 		};
 		const open = async () => {
-			const directAction = await direct.isDisplayed();
-			if (phone) expect(directAction).toBe(!packed);
-			const y = await activate(
-				await (directAction ? direct : more),
-				directAction ? "Object navigator" : "Traveling dock actions",
-			);
-			if (!directAction) {
-				if (phone) await tapMenuItem("Object navigator");
-				else await clickLatestMenuItem("Object navigator");
-			}
+			await expectNavigateGeometry(dock, phone);
+			const y = await activate(await direct, "Navigate");
+			if (phone) await tapMenuItem("Object Navigator");
+			else await clickLatestMenuItem("Object Navigator");
 			await $(PANEL).waitForDisplayed();
 			return y;
 		};
@@ -198,9 +218,9 @@ export async function exerciseTravelingNavigator(journey: "desktop" | "direct-to
 			await browser.waitUntil(
 				async () =>
 					(await more.isDisplayed()) &&
-					!(await direct.isDisplayed()) &&
-					(await more.getAttribute("data-mica-overflow-actions"))?.split(" ").includes("navigator") === true,
-				{ timeoutMsg: "Adding Navigator beside the normal dock actions did not put it in real overflow" },
+					(await direct.isDisplayed()) &&
+					Boolean(await more.getAttribute("data-mica-overflow-actions")),
+				{ timeoutMsg: "Navigation was not direct alongside genuinely packed secondary actions" },
 			);
 			await open();
 			await expectExpanded();

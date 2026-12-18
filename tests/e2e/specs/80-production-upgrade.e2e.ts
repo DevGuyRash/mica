@@ -2549,7 +2549,7 @@ describe("production editor, actions, and focused-history upgrade", function () 
 			footerClusters: document.querySelectorAll(".mica-long-footer-slot .mica-status-cluster").length,
 			save: document.querySelectorAll(".mica-long-head-slot .mica-save-now").length,
 			history: document.querySelectorAll(".mica-long-head-slot .mica-chip").length,
-			copy: document.querySelectorAll(".mica-long-head-slot .mica-long-copy").length,
+			copy: document.querySelectorAll(".mica-long-head-slot .mica-long-scope").length,
 		}));
 		expect(topState.headerClusters).toBe(1);
 		expect(topState.footerClusters).toBe(0);
@@ -2636,32 +2636,36 @@ describe("production editor, actions, and focused-history upgrade", function () 
 		expect(liveDockMiddle.copyWidth).toBeGreaterThanOrEqual(20);
 		expect(liveDockMiddle.duplicateActions).toEqual([]);
 		expect(liveDockMiddle.overlappingActions).toBe(false);
-		const renderedDockCopy = await browser.executeObsidian(async () => {
-			const clipboard = navigator.clipboard as Clipboard & { writeText: (text: string) => Promise<void> };
-			const originalWrite = clipboard.writeText;
-			let copied = "";
-			Object.defineProperty(clipboard, "writeText", {
-				configurable: true,
-				value: async (text: string) => {
-					copied = text;
-				},
-			});
+		await browser.executeObsidian(() => {
+			Reflect.set(window, "__micaDockOriginalWrite", navigator.clipboard.writeText);
+			Reflect.set(window, "__micaDockCopied", "");
+			navigator.clipboard.writeText = async (text) => {
+				Reflect.set(window, "__micaDockCopied", text);
+			};
+		});
+		const renderedDockCopy = await (async () => {
 			try {
-				(
-					document.querySelector(
-						'.mica-live-long-dock-portal [data-mica-dock-action="copy"]',
-					) as HTMLButtonElement
-				).click();
-				await new Promise((resolve) => setTimeout(resolve, 0));
-				return {
-					copied,
+				await $('.mica-live-long-dock-portal [data-mica-dock-action="copy"]').click();
+				const chooser = $(".modal-container .prompt-input");
+				await chooser.waitForDisplayed();
+				await chooser.setValue("Copy current target");
+				await browser.keys("Enter");
+				await browser.waitUntil(() =>
+					browser.executeObsidian(() => Boolean(Reflect.get(window, "__micaDockCopied"))),
+				);
+				return await browser.executeObsidian(() => ({
+					copied: String(Reflect.get(window, "__micaDockCopied")),
 					target:
 						document.querySelector(".mica-live-long-dock-portal .mica-long-scope-text")?.textContent ?? "",
-				};
+				}));
 			} finally {
-				Object.defineProperty(clipboard, "writeText", { configurable: true, value: originalWrite });
+				await browser.executeObsidian(() => {
+					navigator.clipboard.writeText = Reflect.get(window, "__micaDockOriginalWrite");
+					Reflect.deleteProperty(window, "__micaDockOriginalWrite");
+					Reflect.deleteProperty(window, "__micaDockCopied");
+				});
 			}
-		});
+		})();
 		expect(renderedDockCopy.copied).toContain("Long section");
 		expect(renderedDockCopy.copied).not.toContain("```mica");
 		expect(renderedDockCopy.copied).not.toContain("id=long-controls");
