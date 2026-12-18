@@ -193,7 +193,7 @@ const parsePath = (s: string | undefined): number[] => (s ? s.split(".").map(Num
 function collectSpringChips(scope: Element): Map<HTMLElement, SpringTarget> {
 	const chips = new Map<HTMLElement, SpringTarget>();
 	for (const el of scope.querySelectorAll<HTMLElement>(".mica-tab-chip")) {
-		const button = el.querySelector<HTMLElement>(".mica-tab-btn");
+		const button = el.querySelector<HTMLElement>(":scope > .mica-tab-btn[data-mica-tab]");
 		if (button) chips.set(el, { el, button });
 	}
 	return chips;
