@@ -2,7 +2,8 @@
 
 WHEN beginning nontrivial work THEN you SHALL read `ARCHITECTURE.md` for the
 current system design, `RELEASING.md` for release procedures when relevant,
-and `state.md` for unresolved work and active risks. This file contains only
+and the [open issues](https://github.com/DevGuyRash/mica/issues) for unresolved
+work and active risks. This file contains only
 durable decision rules. It is not an incident log, changelog, selector catalog,
 or place for version-specific workarounds.
 
@@ -469,7 +470,9 @@ z-index escalation.
 
 The rendered widget is a `contenteditable=false` island inside editable
 CodeMirror content. WHEN handling widget chrome THEN you SHALL account for
-native caret placement as well as event propagation. WHEN deciding whether to
+native caret placement as well as event propagation. WHEN bumping an
+externalized CodeMirror or Lezer package THEN you SHALL check highlighting in
+live Obsidian. WHEN deciding whether to
 reveal raw source THEN you SHALL accept only user-driven selection
 transactions.
 
@@ -665,10 +668,10 @@ no push destination exists THEN you SHALL finish safe local commits, report the
 exact publication blocker, and request the remote or explicit repository
 creation authority.
 
-WHEN work becomes complete THEN you SHALL remove it from `state.md`. You SHALL
-keep active state limited to unresolved work, future plans, and current risks;
-durable system knowledge belongs in code, architecture documents, tests, or
-this file.
+You SHALL track unresolved work, future plans and current risks as GitHub
+issues, search for an existing issue first, and close it when the work is
+complete. You SHALL NOT keep a status or state file in the repository. Durable
+system knowledge belongs in code, architecture documents, tests, or this file.
 
 Future releases also require the shared [build-provenance gate](docs/RELEASE-CONTRACT.md):
 attest the three exact qualified assets and verify repository, source commit,
