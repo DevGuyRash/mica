@@ -32,7 +32,7 @@ by both hosts, including plain directories without Obsidian or Git.
 storage-format change: every participating client must understand the locator,
 marker, note bindings and shared object addresses before it writes. Old
 note-local sidecars are not an automatic import or fallback path. The release
-must not claim existing-vault cutover until an independent backup, writer quiescence (including Sync if in use), exact object/reference verification, and history/restore checks have succeeded. Preserve old state for rollback outside the live vault. The
+must not claim existing-vault cutover until an independent backup, writer quiescence (including Sync if in use), a staged run in real Obsidian, exact object/reference verification, and history, restore and rollback checks have succeeded. Until they have, keep the original ledgers, journals, captured copies, and accepted and rejected stages. Preserve old state for rollback outside the live vault. The
 one-off owner transfer is external to product code; do not add a permanent
 migration framework, dual writes, or shared-object garbage collection.
 
